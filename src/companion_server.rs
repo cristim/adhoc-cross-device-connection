@@ -37,6 +37,14 @@ fn admit_connection(
 /// (`clipboard_out::written_digest`) so Linux -> Mac does not re-broadcast it.
 pub type EchoGuard = Arc<Mutex<Option<[u8; 32]>>>;
 
+/// The Continuity key id last seen authenticating a real advert from the Mac
+/// (set by the scanner). The keystore holds every key iCloud has ever synced
+/// to this Apple ID, not just the one currently live, and a real Mac rejects
+/// a Handoff advert sealed under a key it does not currently trust; using
+/// whichever key the Mac itself is seen using keeps us on the live one
+/// without guessing which array slot that is.
+pub type ActiveKeyId = Arc<Mutex<Option<String>>>;
+
 /// Serve one Companion-Link peer over `stream` (`PairVerify M1..M4`, then
 /// encrypted `_systemInfo` and `com.apple.handoff.payload-request`).
 pub async fn serve_connection<S, F, Fut>(
@@ -289,7 +297,11 @@ async fn is_echo_of_last_pull(echo_guard: &EchoGuard, digest: &[u8; 32]) -> bool
 
 /// Watch Wayland clipboard changes via `wl-paste --watch` and broadcast
 /// encrypted `0x0c` BLE Handoff advertisements when the local user copies.
-pub async fn run_clipboard_broadcaster(keys: Vec<HandoffKey>, echo_guard: EchoGuard) -> Result<()> {
+pub async fn run_clipboard_broadcaster(
+    keys: Vec<HandoffKey>,
+    echo_guard: EchoGuard,
+    active_key_id: ActiveKeyId,
+) -> Result<()> {
     if keys.is_empty() {
         anyhow::bail!("no Continuity keys available for BLE broadcasting");
     }
@@ -311,9 +323,17 @@ pub async fn run_clipboard_broadcaster(keys: Vec<HandoffKey>, echo_guard: EchoGu
     // Held only so replacing or dropping it aborts the advert.
     let mut _adv_task: Option<AbortOnDrop> = None;
     let mut counter: u16 = rand::random();
-    let key = keys[0].clone();
 
     while let Some(_line) = lines.next_line().await? {
+        // Re-pick every time: the Mac can rotate its active key while we run,
+        // and the observed id (if any) always wins over the arbitrary first
+        // array entry.
+        let key = match active_key_id.lock().await.as_deref() {
+            Some(id) => keys.iter().find(|k| k.id == id).unwrap_or(&keys[0]),
+            None => &keys[0],
+        }
+        .clone();
+
         let pb = match clipboard_out::read_clipboard().await {
             Ok(pb) => pb,
             Err(e) => {
@@ -332,18 +352,27 @@ pub async fn run_clipboard_broadcaster(keys: Vec<HandoffKey>, echo_guard: EchoGu
         counter = counter.wrapping_add(1);
         let mut activity_hash = [0u8; 7];
         activity_hash.copy_from_slice(&digest[..7]);
+        // Real Mac adverts captured on this LAN carry 0x08 (clipboard
+        // available) together with 0x10 (the reference parser's
+        // "pasteboard version bit"); ours only ever sent 0x08 alone, which
+        // may be why a receiving Mac never treats it as actionable.
         let payload = HandoffPayload {
             status: 0x00,
             activity_hash,
-            flags: HandoffFlags::from_byte(0x08),
+            flags: HandoffFlags::from_byte(0x08 | 0x10),
         };
-        let tlv = match HandoffBle::seal(&key.key, counter.to_le_bytes(), &payload) {
+        let mut tlv = match HandoffBle::seal(&key.key, counter.to_le_bytes(), &payload) {
             Ok(t) => t,
             Err(e) => {
                 tracing::warn!(error = %e, "failed to seal Handoff BLE advert");
                 continue;
             }
         };
+        // TEST-ONLY: real Mac adverts carry a trailing Nearby Info (0x10)
+        // TLV after Handoff; ours never did. Appending a just-captured real
+        // one verbatim (its auth tag's derivation isn't published) to see if
+        // presence alone is what gates sharingd's type-12 dispatch.
+        tlv.extend_from_slice(&hex::decode("1006441dd6b94f08").unwrap());
 
         _adv_task = None;
         let key_id = key.id.clone();
@@ -354,11 +383,12 @@ pub async fn run_clipboard_broadcaster(keys: Vec<HandoffKey>, echo_guard: EchoGu
             flags = format_args!("{:#04x}", payload.flags.raw),
             counter,
             tlv_len = tlv.len(),
+            tlv_hex = %hex::encode(&tlv),
             "0x0c advert content"
         );
         _adv_task = Some(AbortOnDrop(tokio::spawn(async move {
             tracing::info!(key = %key_id, counter, "broadcasting 0x0c Universal Clipboard BLE advert");
-            if let Err(e) = crate::advertise::broadcast(tlv, 20, 100).await {
+            if let Err(e) = crate::advertise::broadcast(tlv, 3600, 100).await {
                 tracing::warn!(error = %format!("{e:#}"), "BLE 0x0c broadcast failed");
             }
         })));

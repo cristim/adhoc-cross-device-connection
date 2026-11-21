@@ -119,6 +119,7 @@ pub async fn run_with_reporter(
     let store = KeyStore::load(&cfg.keys)?;
     let adv_keys = store.keys.clone();
     let echo_guard: companion_server::EchoGuard = Arc::new(Mutex::new(None));
+    let active_key_id: companion_server::ActiveKeyId = Arc::new(Mutex::new(None));
 
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let scanner = Scanner::new(store).await?.with_events(tx);
@@ -142,8 +143,13 @@ pub async fn run_with_reporter(
     // two Mac-originated re-adverts of the same old content would clear the
     // shared guard, making the old content look "new" again on the next pull.
     let last_landed_from_mac: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
+    let observed_key_id = active_key_id.clone();
     let process = async {
         while let Some(event) = rx.recv().await {
+            // Record the key id a real advert from the Mac just authenticated
+            // under, so the broadcaster seals our own adverts with the key
+            // the Mac is actually using right now, not an arbitrary one.
+            *observed_key_id.lock().await = Some(event.key_id.clone());
             tracing::info!(
                 device=%event.device,
                 key=%event.key_id,
@@ -237,16 +243,27 @@ pub async fn run_with_reporter(
         }
         anyhow::Ok(())
     };
+    // Without `rpBA`, a Mac that just saw our Handoff BLE advert has no way
+    // to tell that this mDNS service belongs to the device that sent it, and
+    // will not connect to pull the clipboard; a lookup failure must not block
+    // starting the server, since Mac -> Linux pulls don't need it.
+    let ble_addr = match crate::advertise::local_address().await {
+        Ok(addr) => Some(addr),
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "could not read local Bluetooth address; omitting rpBA from companion-link TXT record");
+            None
+        }
+    };
     // A local-listener failure (bind, mDNS init, or an accept error) must not
     // end the whole clipboard task: an explicit remote endpoint lets pulls
     // continue without it, same as the broadcaster's own failure isolation.
     let server_fut = park_on_exit(
         "Companion-Link server",
-        companion_server::run_server(server_identity, 0, None),
+        companion_server::run_server(server_identity, 0, ble_addr),
     );
     let broadcaster_fut = park_on_exit(
         "Linux -> Mac clipboard watcher",
-        companion_server::run_clipboard_broadcaster(adv_keys, echo_guard),
+        companion_server::run_clipboard_broadcaster(adv_keys, echo_guard, active_key_id),
     );
     tokio::select! {
         r = scanner.run() => r,
@@ -270,7 +287,11 @@ mod tests {
         assert!(tokio::time::timeout(wait, finished).await.is_err());
         let no_keys = park_on_exit(
             "t",
-            companion_server::run_clipboard_broadcaster(vec![], Arc::new(Mutex::new(None))),
+            companion_server::run_clipboard_broadcaster(
+                vec![],
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(None)),
+            ),
         );
         assert!(tokio::time::timeout(wait, no_keys).await.is_err());
     }

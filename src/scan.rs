@@ -170,7 +170,7 @@ impl Worker {
         let Some(ble) = HandoffBle::parse(data) else {
             return;
         };
-        tracing::debug!(%addr, status = ble.status, ctr = ?ble.counter_iv, "handoff advert");
+        tracing::debug!(%addr, status = ble.status, ctr = ?ble.counter_iv, raw_len = data.len(), raw_hex = %hex::encode(data), "handoff advert");
 
         if self.capture {
             self.capture_line(addr, data, &ble);
