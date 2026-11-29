@@ -169,11 +169,34 @@ pub mod uc {
         const K_OS: &'static str = "osVersion";
 
         pub(super) fn to_value(&self, msg_type: u64, xid: u64) -> Value {
-            let content = Value::dict([
-                (Self::K_NAME, Value::Str(self.name.clone())),
-                (Self::K_MODEL, Value::Str(self.model.clone())),
-                (Self::K_OS, Value::Str(self.os_version.clone())),
-            ]);
+            self.to_value_with_id(msg_type, xid, None)
+        }
+
+        pub(super) fn to_value_with_id(
+            &self,
+            msg_type: u64,
+            xid: u64,
+            pairing_id: Option<&str>,
+        ) -> Value {
+            let mut content_pairs = vec![
+                (
+                    Value::Str(Self::K_NAME.into()),
+                    Value::Str(self.name.clone()),
+                ),
+                (
+                    Value::Str(Self::K_MODEL.into()),
+                    Value::Str(self.model.clone()),
+                ),
+                (
+                    Value::Str(Self::K_OS.into()),
+                    Value::Str(self.os_version.clone()),
+                ),
+            ];
+            if let Some(id) = pairing_id {
+                content_pairs.push((Value::Str("_i".into()), Value::Str(id.into())));
+                content_pairs.push((Value::Str("_idsID".into()), Value::Str(id.into())));
+            }
+            let content = Value::Dict(content_pairs);
             let mut pairs = vec![
                 (Value::Str(K_TYPE.into()), Value::Int(msg_type)),
                 (Value::Str(K_XID.into()), Value::Int(xid)),
@@ -270,7 +293,7 @@ pub use uc::{Pasteboard, PasteboardItem, SystemInfo};
 // ContentChannel and framed as EncryptedData ContinuityPackets. The exact
 // four-byte wire header is authenticated as AAD, as in the reference protocol.
 
-async fn send_opack<S: AsyncWrite + Unpin>(
+pub(crate) async fn send_opack<S: AsyncWrite + Unpin>(
     stream: &mut S,
     channel: &mut ContentChannel,
     value: &Value,
@@ -285,7 +308,7 @@ async fn send_opack<S: AsyncWrite + Unpin>(
     .await
 }
 
-async fn recv_opack<S: AsyncRead + Unpin>(
+pub(crate) async fn recv_opack<S: AsyncRead + Unpin>(
     stream: &mut S,
     channel: &mut ContentChannel,
 ) -> Result<Value> {
@@ -313,6 +336,7 @@ pub struct Session<S> {
     channel: ContentChannel,
     xid: u64,
     peer_label: Option<String>,
+    pairing_id: Option<String>,
 }
 
 const MAX_SKIPPED_EVENTS: usize = 16;
@@ -322,6 +346,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     /// encrypted session. Transport-independent: `stream` is any async byte
     /// stream (a TCP socket in production, a loopback socket in tests).
     pub async fn handshake(mut stream: S, identity: PairingIdentity) -> Result<Self> {
+        let pairing_id = identity.pairing_id.clone();
         let mut client = PairVerifyClient::new(identity);
         write_packet(&mut stream, &client.build_m1())
             .await
@@ -347,6 +372,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             channel,
             xid: 1,
             peer_label,
+            pairing_id,
+        })
+    }
+
+    /// Run Transient Pair-Setup M1->M4 (`Flags=0x10`, `fixedPIN="public"`) over
+    /// `stream` and transition directly into an encrypted [`Session`] without
+    /// requiring a long-term `RPIdentity` keypair.
+    pub async fn handshake_transient(mut stream: S, pin: &str) -> Result<Self> {
+        let session_key = crate::pair_setup::run_transient_pair_setup(&mut stream, pin)
+            .await
+            .context("stage Transient Pair-Setup M1..M4")?;
+        let channel =
+            ContentChannel::from_shared_secret(&session_key, crate::companion::Role::Client);
+        Ok(Session {
+            stream,
+            channel,
+            xid: 1,
+            peer_label: Some("transient".into()),
+            pairing_id: None,
         })
     }
 
@@ -392,11 +436,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         send_opack(
             &mut self.stream,
             &mut self.channel,
-            &ours.to_value(uc::MSG_REQUEST, xid),
+            &ours.to_value_with_id(uc::MSG_REQUEST, xid, self.pairing_id.as_deref()),
         )
         .await
         .context("stage system_info: sending request")?;
         let resp = self.recv_response(xid, "system_info").await?;
+        tracing::debug!(?resp, "system_info response");
         Ok(SystemInfo::from_value(&resp))
     }
 
@@ -455,6 +500,27 @@ pub async fn connect(
     .await
     .context("Pair-Verify timed out")?
     .context("companion-link Pair-Verify handshake failed")
+}
+
+/// Connect to a companion-link peer over TCP and run Transient Pair-Setup M1..M4
+/// (`Flags=0x10`, `fixedPIN="public"`), returning the encrypted [`Session`].
+pub async fn connect_transient(host: &str, port: u16, pin: &str) -> Result<Session<TcpStream>> {
+    let stream = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        Ok::<_, anyhow::Error>(
+            TcpStream::connect(crate::discover::socket_target(host, port).await?).await?,
+        )
+    })
+    .await
+    .context("TCP connection timed out")?
+    .with_context(|| format!("connecting to companion-link at {host}:{port}"))?;
+    stream.set_nodelay(true).ok();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        Session::handshake_transient(stream, pin),
+    )
+    .await
+    .context("Transient Pair-Setup timed out")?
+    .context("companion-link Transient Pair-Setup handshake failed")
 }
 
 // ---------------------------------------------------------------------------
@@ -524,12 +590,14 @@ pub fn matched_loopback_identities() -> (PairingIdentity, PairingIdentity) {
     let client_vk = client_sk.verifying_key();
     let server_vk = server_sk.verifying_key();
     let client = PairingIdentity {
+        pairing_id: None,
         signing: client_sk,
         device_irk: [0u8; 16],
         peers: vec![("mock-server".into(), server_vk)],
         peer_irks: vec![],
     };
     let server = PairingIdentity {
+        pairing_id: None,
         signing: server_sk,
         device_irk: [0u8; 16],
         peers: vec![("mock-client".into(), client_vk)],
@@ -784,12 +852,14 @@ mod tests {
         // Unknown signing keys must never authorize clipboard access.
         use ed25519_dalek::SigningKey;
         let client = PairingIdentity {
+            pairing_id: None,
             signing: SigningKey::generate(&mut rand::rngs::OsRng),
             device_irk: [0u8; 16],
             peers: vec![], // knows no peers
             peer_irks: vec![],
         };
         let server = PairingIdentity {
+            pairing_id: None,
             signing: SigningKey::generate(&mut rand::rngs::OsRng),
             device_irk: [0u8; 16],
             peers: vec![],

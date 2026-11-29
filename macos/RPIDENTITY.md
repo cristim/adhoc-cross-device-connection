@@ -160,21 +160,14 @@ security dump-keychain 2>/dev/null | grep -iE 'rapport|remotepair|RPIdentity|all
 #    whereas a software key returns the raw 32/64 bytes.
 ```
 
-A Frida one-liner (attach to `rapportd`, hook the export call):
-
-```javascript
-// probe-edsk.js —  frida -n rapportd -l probe-edsk.js  (SIP disabled)
-const f = Module.findExportByName('Security', 'SecKeyCopyExternalRepresentation');
-Interceptor.attach(f, {
-  onLeave(ret) {
-    console.log('SecKeyCopyExternalRepresentation ->',
-      ret.isNull() ? 'NULL  (SEP-protected / non-exportable)' : 'data (SOFTWARE key, exportable!)');
-  }
-});
-// Also check whether the signing key advertises the Secure Enclave token:
-const attrs = Module.findExportByName('Security', 'SecKeyCopyAttributes');
-Interceptor.attach(attrs, { onLeave() { /* inspect kSecAttrTokenID == kSecAttrTokenIDSecureEnclave */ } });
-```
+`macos/probe-edsk.js` does this: attach with `frida -n rapportd -l
+macos/probe-edsk.js` (SIP disabled). It hooks the same export call and logs
+`NULL` (SEP-protected) the same way the original one-liner did, but if the
+call ever returns actual data, it also reads out the raw bytes via
+`CFDataGetLength`/`CFDataGetBytePtr` and writes them to `edsk-dump.json` in
+the shape `rpidentity-to-json.py --from-self-dump` already expects --
+turning a positive diagnostic directly into something you can feed `ac-dc`
+on the next step, rather than needing a second pass to actually capture it.
 
 **Interpretation:**
 - `NULL` / `errSecUnimplemented` / `kSecAttrTokenIDSecureEnclave` present →

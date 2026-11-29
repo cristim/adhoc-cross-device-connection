@@ -16,6 +16,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+pub use storage::{validate_max_disk_percent, DEFAULT_MAX_DISK_PERCENT};
 use tokio_rustls::{
     rustls::{
         self,
@@ -30,6 +31,11 @@ pub(super) struct IdentityBundle {
     pub cert: CertificateDer<'static>,
     pub key: PrivateKeyDer<'static>,
     pub record: Option<Vec<u8>>,
+    /// The certificate PEM actually loaded: `certificate.pem` once an Apple
+    /// identity is paired, `certificate.self-signed.pem` otherwise. Callers
+    /// that need the raw file (e.g. to preserve a chain) must use this path,
+    /// not guess the Apple-paired name.
+    pub cert_path: PathBuf,
 }
 
 fn load_and_verify_pair(
@@ -82,20 +88,26 @@ fn generate_self_signed(cert_path: &Path, key_path: &Path) -> Result<()> {
         .build(&x.x509v3_context(None, None))?;
     x.append_extension(san)?;
     x.sign(&key, MessageDigest::sha256())?;
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(key_path)?;
-    f.write_all(&key.private_key_to_pem_pkcs8()?)?;
-    f.sync_all()?;
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(cert_path)?;
-    f.write_all(&x.build().to_pem()?)?;
-    f.sync_all()?;
+    let key_pem = key.private_key_to_pem_pkcs8()?;
+    let cert_pem = x.build().to_pem()?;
+    // A half pair would make identity_bundle fail forever, so undo the file this call created.
+    let write_new = |path: &Path, bytes: &[u8]| -> Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            let _ = std::fs::remove_file(path);
+            return Err(e.into());
+        }
+        Ok(())
+    };
+    write_new(key_path, &key_pem)?;
+    if let Err(e) = write_new(cert_path, &cert_pem) {
+        let _ = std::fs::remove_file(key_path);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -124,7 +136,12 @@ pub(super) fn identity_bundle(dir: &Path) -> Result<IdentityBundle> {
         } else {
             None
         };
-        return Ok(IdentityBundle { cert, key, record });
+        return Ok(IdentityBundle {
+            cert,
+            key,
+            record,
+            cert_path,
+        });
     }
 
     let ss_cert = dir.join("certificate.self-signed.pem");
@@ -142,6 +159,7 @@ pub(super) fn identity_bundle(dir: &Path) -> Result<IdentityBundle> {
         cert,
         key,
         record: None,
+        cert_path: ss_cert,
     })
 }
 
@@ -182,20 +200,6 @@ pub fn service_id(identity_dir: &Path) -> Result<String> {
     let (cert, _) = identity(identity_dir)?;
     use sha2::{Digest, Sha256};
     Ok(hex::encode(&Sha256::digest(cert.as_ref())[..6]))
-}
-pub fn radio_state() -> Option<serde_json::Value> {
-    let v: serde_json::Value =
-        serde_json::from_slice(&std::fs::read("/run/brcmfmac-awdl/discovery.json").ok()?).ok()?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    (v["active"] == true
-        && v["expires_at"].as_u64().is_some_and(|t| t > now)
-        && v["updated_at"]
-            .as_u64()
-            .is_some_and(|t| t <= now && now - t < 15))
-    .then_some(v)
 }
 fn tls(dir: &Path) -> Result<TlsAcceptor> {
     let (cert, key) = identity(dir)?;
@@ -248,19 +252,55 @@ fn board(entries: &[archive::Entry]) -> Pasteboard {
             .collect(),
     }
 }
-async fn deliver(entries: Vec<archive::Entry>, dest: PathBuf, notify: bool) -> Result<()> {
+pub fn validate_http_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty()
+            && trimmed.len() <= 4096
+            && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "unsupported link"
+    );
+    let rest = ["https://", "http://"]
+        .iter()
+        .find(|scheme| {
+            trimmed
+                .get(..scheme.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+        })
+        .map(|scheme| &trimmed[scheme.len()..])
+        .context("unsupported link scheme")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = match host_port.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host_port.split(':').next().unwrap_or(""),
+    };
+    ensure!(!host.is_empty(), "link missing host");
+    Ok(trimmed.to_string())
+}
+
+async fn deliver(
+    entries: Vec<archive::Entry>,
+    dest: PathBuf,
+    notify: bool,
+    copy_to_clipboard: bool,
+) -> Result<()> {
     ensure!(
         !entries.is_empty(),
         "transfer contains no supported regular files"
     );
     let paths = archive::store(&dest, &entries)?;
-    let pb = board(&entries);
-    let copied = match crate::clipboard_out::copy_pasteboard(&pb) {
-        Ok(out) => out.is_some_and(|o| o.spawned),
-        Err(e) => {
-            tracing::warn!(error=%e,"files saved but clipboard unavailable");
-            false
+    let copied = if copy_to_clipboard {
+        let pb = board(&entries);
+        match crate::clipboard_out::copy_pasteboard(&pb) {
+            Ok(out) => out.is_some_and(|o| o.spawned),
+            Err(e) => {
+                tracing::warn!(error=%e,"files saved but clipboard unavailable");
+                false
+            }
         }
+    } else {
+        false
     };
     tracing::info!(
         files = paths.len(),
@@ -344,6 +384,11 @@ fn has_valid_sender_record(dict: &plist::Dictionary) -> bool {
         .is_some_and(|b| !b.is_empty() && b.len() <= MAX_VALIDATION_RECORD_BYTES)
 }
 
+enum Reply {
+    Body(Vec<u8>, bool),
+    Status(u16),
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn connection(
     stream: tokio::net::TcpStream,
@@ -356,6 +401,8 @@ async fn connection(
     sessions: Sessions,
     visibility: VisibilityMode,
     record: Option<Arc<Vec<u8>>>,
+    max_disk_percent: u8,
+    copy_to_clipboard: bool,
 ) -> Result<()> {
     let peer = stream.peer_addr()?.ip();
     let started = std::time::Instant::now();
@@ -368,179 +415,207 @@ async fn connection(
     for _ in 0..32 {
         let req = tokio::time::timeout(
             Duration::from_secs(3600),
-            http::read_spooled(&mut io, || {
-                sessions
-                    .approved
-                    .lock()
-                    .unwrap()
-                    .remove(&peer)
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(120))
-            }),
+            http::read_spooled(
+                &mut io,
+                || {
+                    sessions
+                        .approved
+                        .lock()
+                        .unwrap()
+                        .remove(&peer)
+                        .is_some_and(|t| t.elapsed() < Duration::from_secs(120))
+                },
+                || storage::max_allowed_bytes(&dest, max_disk_percent),
+            ),
         )
         .await
         .context("Airdrop-compatible request timed out")??;
         tracing::info!(%peer,endpoint=%req.path,"Airdrop-compatible incoming request");
-        let result = match req.path.as_str() {
-            "/Discover" => {
-                let value = plist::Value::from_reader(Cursor::new(&req.body))
-                    .context("invalid Discover plist")?;
-                let dict = value
-                    .as_dictionary()
-                    .context("Discover must be a dictionary")?;
-                if visibility == VisibilityMode::ContactsOnly && !has_valid_sender_record(dict) {
-                    Err(Unauthorized.into())
-                } else {
-                    Ok((
-                        response(&name, record.as_deref().map(Vec::as_slice))?,
-                        false,
-                    ))
+        let http::Request {
+            path,
+            headers,
+            body: request_body,
+            upload,
+        } = req;
+        let result: Result<Reply> = async {
+            match path.as_str() {
+                "/Discover" => {
+                    let value = plist::Value::from_reader(Cursor::new(&request_body))
+                        .context("invalid Discover plist")?;
+                    let dict = value
+                        .as_dictionary()
+                        .context("Discover must be a dictionary")?;
+                    if visibility == VisibilityMode::ContactsOnly && !has_valid_sender_record(dict) {
+                        Err(Unauthorized.into())
+                    } else {
+                        Ok(Reply::Body(
+                            response(&name, record.as_deref().map(Vec::as_slice))?,
+                            false,
+                        ))
+                    }
                 }
-            }
-            "/Ask" => {
-                let value = plist::Value::from_reader(Cursor::new(&req.body))?;
-                let dict = value.as_dictionary().context("Ask must be a dictionary")?;
-                if visibility == VisibilityMode::ContactsOnly && !has_valid_sender_record(dict) {
-                    Err(Unauthorized.into())
-                } else {
-                    let links = is_link_transfer(dict.get("TransferType"))
-                        || (dict.contains_key("Items") && !dict.contains_key("Files"));
-                    if let Some(approval) = &sessions.approval {
-                        let sender = dict
-                            .get("SenderComputerName")
-                            .and_then(plist::Value::as_string)
-                            .unwrap_or("Nearby device")
-                            .chars()
-                            .filter(|c| !c.is_control())
-                            .take(128)
-                            .collect();
-                        let items = if links {
+                "/Ask" => {
+                    let value = plist::Value::from_reader(Cursor::new(&request_body))?;
+                    let dict = value.as_dictionary().context("Ask must be a dictionary")?;
+                    if visibility == VisibilityMode::ContactsOnly && !has_valid_sender_record(dict) {
+                        Err(Unauthorized.into())
+                    } else {
+                        let links = is_link_transfer(dict.get("TransferType"))
+                            || (dict.contains_key("Items") && !dict.contains_key("Files"));
+                        let urls = if links {
                             dict.get("Items")
+                                .and_then(plist::Value::as_array)
+                                .context("link Items missing")?
+                                .iter()
+                                .map(|v| validate_http_url(v.as_string().context("link is not text")?))
+                                .collect::<Result<Vec<_>>>()?
                         } else {
-                            dict.get("Files")
-                        }
-                        .and_then(plist::Value::as_array)
-                        .context("Ask has no items")?
-                        .iter()
-                        .take(512)
-                        .map(|v| {
-                            if links {
-                                v.as_string()
-                            } else {
-                                v.as_dictionary()
-                                    .and_then(|d| d.get("FileName"))
-                                    .and_then(plist::Value::as_string)
-                            }
-                            .unwrap_or("File")
-                            .chars()
-                            .filter(|c| !c.is_control())
-                            .take(256)
-                            .collect()
-                        })
-                        .collect();
-                        let (decision, result) = tokio::sync::oneshot::channel();
-                        let accepted = match approval.try_send(Incoming {
-                            sender,
-                            items,
-                            decision,
-                        }) {
-                            Ok(()) => tokio::time::timeout(Duration::from_secs(90), result)
-                                .await
-                                .ok()
-                                .and_then(Result::ok)
-                                .unwrap_or(false),
-                            Err(_) => false,
+                            Vec::new()
                         };
-                        if !accepted {
-                            http::respond(io.get_mut(), 403, b"").await?;
-                            continue;
-                        }
-                    }
-                    if links {
-                        let mut entries = Vec::new();
-                        for url in dict
-                            .get("Items")
+                        if let Some(approval) = &sessions.approval {
+                            let sender = dict
+                                .get("SenderComputerName")
+                                .and_then(plist::Value::as_string)
+                                .unwrap_or("Nearby device")
+                                .chars()
+                                .filter(|c| !c.is_control())
+                                .take(128)
+                                .collect();
+                            let items = if links {
+                                dict.get("Items")
+                            } else {
+                                dict.get("Files")
+                            }
                             .and_then(plist::Value::as_array)
-                            .context("link Items missing")?
-                        {
-                            let url = url.as_string().context("link is not text")?;
-                            ensure!(
-                                (url.starts_with("https://") || url.starts_with("http://"))
-                                    && !url.chars().any(char::is_control),
-                                "unsupported link"
-                            );
-                            entries.push(archive::Entry {
-                                name: "shared-link.txt".into(),
-                                bytes: url.as_bytes().to_vec(),
-                            });
+                            .context("Ask has no items")?
+                            .iter()
+                            .take(512)
+                            .map(|v| {
+                                if links {
+                                    v.as_string()
+                                } else {
+                                    v.as_dictionary()
+                                        .and_then(|d| d.get("FileName"))
+                                        .and_then(plist::Value::as_string)
+                                }
+                                .unwrap_or("File")
+                                .chars()
+                                .filter(|c| !c.is_control())
+                                .take(256)
+                                .collect()
+                            })
+                            .collect();
+                            let (decision, result) = tokio::sync::oneshot::channel();
+                            let accepted = match approval.try_send(Incoming {
+                                sender,
+                                items,
+                                decision,
+                            }) {
+                                Ok(()) => tokio::time::timeout(Duration::from_secs(90), result)
+                                    .await
+                                    .ok()
+                                    .and_then(Result::ok)
+                                    .unwrap_or(false),
+                                Err(_) => false,
+                            };
+                            if !accepted {
+                                return Ok(Reply::Status(403));
+                            }
                         }
-                        deliver(entries, dest.clone(), notify).await?;
+                        if links {
+                            let entries = urls
+                                .into_iter()
+                                .map(|url| archive::Entry {
+                                    name: "shared-link.txt".into(),
+                                    bytes: url.into_bytes(),
+                                })
+                                .collect();
+                            deliver(entries, dest.clone(), notify, copy_to_clipboard).await?;
+                        }
+                        if !links {
+                            let mut grants = sessions.approved.lock().unwrap();
+                            grants.retain(|_, t| t.elapsed() < Duration::from_secs(120));
+                            ensure!(grants.len() < 128, "too many pending transfers");
+                            grants.insert(peer, std::time::Instant::now());
+                        }
+                        Ok(Reply::Body(response(&name, None)?, links))
                     }
-                    if !links {
-                        let mut grants = sessions.approved.lock().unwrap();
-                        grants.retain(|_, t| t.elapsed() < Duration::from_secs(120));
-                        ensure!(grants.len() < 128, "too many pending transfers");
-                        grants.insert(peer, std::time::Instant::now());
+                }
+                "/Upload" => {
+                    let ty = headers
+                        .get("content-type")
+                        .map(|s| s.split(';').next().unwrap_or(""))
+                        .unwrap_or("");
+                    if !matches!(ty, "application/x-cpio" | "application/x-dvzip") {
+                        return Ok(Reply::Status(415));
                     }
-                    Ok((response(&name, None)?, links))
+                    let upload = upload.context("upload spool missing")?;
+                    let ty = ty.to_owned();
+                    let directory = dest.clone();
+                    let limit = upload.limit;
+                    let cancellation = cancel::Guard(cancel::Token::default());
+                    let token = cancellation.0.clone();
+                    let saved = tokio::task::spawn_blocking(move || {
+                        use std::io::Seek;
+                        let mut file = upload.file.reopen()?;
+                        file.rewind()?;
+                        storage::receive_cancel_with_limit(file, &ty, &directory, token, limit)
+                    })
+                    .await??;
+                    let copied = if copy_to_clipboard {
+                        let pb = if saved.clipboard.is_empty() {
+                            crate::companion_client::Pasteboard {
+                                items: vec![crate::companion_client::PasteboardItem {
+                                    uti: "public.utf8-plain-text".into(),
+                                    data: saved.directory.display().to_string().into_bytes(),
+                                }],
+                            }
+                        } else {
+                            board(&saved.clipboard)
+                        };
+                        crate::clipboard_out::copy_pasteboard(&pb)
+                            .ok()
+                            .is_some_and(|v| v.is_some_and(|v| v.spawned))
+                    } else {
+                        false
+                    };
+                    tracing::info!(
+                        files = saved.files,
+                        bytes = saved.bytes,
+                        copied,
+                        "Airdrop-compatible transfer received"
+                    );
+                    println!(
+                        "{}",
+                        serde_json::json!({"received":saved.directory,"files":saved.files,"bytes":saved.bytes,"copied":copied})
+                    );
+                    if notify {
+                        let _ = tokio::process::Command::new("notify-send")
+                            .args([
+                                "Airdrop-compatible received",
+                                &format!(
+                                    "Saved {} file(s) in {}",
+                                    saved.files,
+                                    saved.directory.display()
+                                ),
+                            ])
+                            .kill_on_drop(true)
+                            .spawn();
+                    }
+                    Ok(Reply::Body(Vec::new(), true))
                 }
+                _ => Err(anyhow::anyhow!(
+                    "Upload requires Ask on the same TLS connection"
+                )),
             }
-            "/Upload" => {
-                let ty = req
-                    .headers
-                    .get("content-type")
-                    .map(|s| s.split(';').next().unwrap_or(""))
-                    .unwrap_or("");
-                if !matches!(ty, "application/x-cpio" | "application/x-dvzip") {
-                    http::respond(io.get_mut(), 415, b"").await?;
-                    continue;
-                }
-                let upload = req.upload.context("upload spool missing")?;
-                let ty = ty.to_owned();
-                let directory = dest.clone();
-                let cancellation = cancel::Guard(cancel::Token::default());
-                let token = cancellation.0.clone();
-                let saved = tokio::task::spawn_blocking(move || {
-                    use std::io::Seek;
-                    let mut file = upload.reopen()?;
-                    file.rewind()?;
-                    storage::receive_cancel(file, &ty, &directory, token)
-                })
-                .await??;
-                let copied = crate::clipboard_out::copy_pasteboard(&board(&saved.clipboard))
-                    .ok()
-                    .is_some_and(|v| v.is_some_and(|v| v.spawned));
-                tracing::info!(
-                    files = saved.files,
-                    bytes = saved.bytes,
-                    copied,
-                    "Airdrop-compatible transfer received"
-                );
-                println!(
-                    "{}",
-                    serde_json::json!({"received":saved.directory,"files":saved.files,"bytes":saved.bytes,"copied":copied})
-                );
-                if notify {
-                    let _ = tokio::process::Command::new("notify-send")
-                        .args([
-                            "Airdrop-compatible received",
-                            &format!(
-                                "Saved {} file(s) in {}",
-                                saved.files,
-                                saved.directory.display()
-                            ),
-                        ])
-                        .kill_on_drop(true)
-                        .spawn();
-                }
-                Ok((Vec::new(), true))
-            }
-            _ => Err(anyhow::anyhow!(
-                "Upload requires Ask on the same TLS connection"
-            )),
-        };
+        }
+        .await;
         match result {
-            Ok((body, done)) => {
-                if req.path == "/Discover" {
+            Ok(Reply::Status(status)) => {
+                http::respond(io.get_mut(), status, b"").await?;
+            }
+            Ok(Reply::Body(body, done)) => {
+                if path == "/Discover" {
                     http::respond_close(io.get_mut(), 200, &body).await?;
                     tracing::debug!(%peer, "Airdrop-compatible discovery response sent; closing discovery connection");
                     return Ok(());
@@ -559,7 +634,7 @@ async fn connection(
                 }
             }
             Err(e) if e.is::<Unauthorized>() => {
-                if req.path == "/Discover" {
+                if path == "/Discover" {
                     http::respond_close(io.get_mut(), 401, b"").await?;
                 } else {
                     http::respond(io.get_mut(), 401, b"").await?;
@@ -600,9 +675,12 @@ pub struct Config {
     pub radio_managed: bool,
     pub ble_wake: bool,
     pub visibility: VisibilityMode,
+    pub max_disk_percent: u8,
+    pub copy_to_clipboard: bool,
     pub approval: Option<tokio::sync::mpsc::Sender<Incoming>>,
 }
 pub async fn run(c: Config) -> Result<()> {
+    storage::validate_max_disk_percent(c.max_disk_percent)?;
     ensure!(
         RECEIVE_SECONDS.contains(&c.seconds),
         "{}",
@@ -618,6 +696,11 @@ pub async fn run(c: Config) -> Result<()> {
         ensure!(
             bundle.record.is_some(),
             "Contacts Only mode requires validation_record.cms in identity directory"
+        );
+        let senders = crate::contacts::TrustedSenders::load(&crate::contacts::default_path())?;
+        ensure!(
+            !senders.is_empty(),
+            "Contacts Only mode requires at least one trusted sender (run: ac-dc contacts add <email-or-phone>)"
         );
     }
     let record = bundle.record.map(Arc::new);
@@ -687,7 +770,7 @@ pub async fn run(c: Config) -> Result<()> {
             _=&mut shutdown=>break,
             Some(())=rx.recv()=>{if c.once{break;}},
             Some(result)=tasks.join_next(),if !tasks.is_empty()=>{if let Ok(Err(e))=result{tracing::info!(error=%format!("{e:#}"),"Airdrop-compatible connection ended");}},
-            result=listener.accept()=>{let (s,_)=result?;if tasks.len()>=4{drop(s);continue;}tasks.spawn(connection(s,acceptor.clone(),c.name.clone(),dest.clone(),c.notify,c.open_destination,tx.clone(),sessions.clone(),c.visibility,record.clone()));}
+            result=listener.accept()=>{let (s,_)=result?;if tasks.len()>=4{drop(s);continue;}tasks.spawn(connection(s,acceptor.clone(),c.name.clone(),dest.clone(),c.notify,c.open_destination,tx.clone(),sessions.clone(),c.visibility,record.clone(),c.max_disk_percent,c.copy_to_clipboard));}
         }
     }
     tasks.abort_all();
@@ -733,6 +816,8 @@ mod tests {
                 Sessions::default(),
                 VisibilityMode::Everyone,
                 None,
+                storage::DEFAULT_MAX_DISK_PERCENT,
+                false,
             )
             .await
         });
@@ -925,6 +1010,8 @@ mod sender_tests {
                     sessions.clone(),
                     VisibilityMode::Everyone,
                     None,
+                    storage::DEFAULT_MAX_DISK_PERCENT,
+                    false,
                 ));
             }
         });
@@ -1178,6 +1265,8 @@ mod upload_wire_tests {
                     Sessions::default(),
                     VisibilityMode::ContactsOnly,
                     Some(Arc::new(b"srv-cms".to_vec())),
+                    storage::DEFAULT_MAX_DISK_PERCENT,
+                    false,
                 )
                 .await;
             }
@@ -1245,5 +1334,249 @@ mod upload_wire_tests {
             .await
             .unwrap();
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn validate_http_url_allows_only_http_and_https_with_host() {
+        assert_eq!(
+            validate_http_url("HTTPS://example.com/path?a=1").unwrap(),
+            "HTTPS://example.com/path?a=1"
+        );
+        assert!(validate_http_url("file:///etc/passwd").is_err());
+        assert!(validate_http_url("smb://host/share").is_err());
+        assert!(validate_http_url("javascript:alert(1)").is_err());
+        assert!(validate_http_url("https:///no-host").is_err());
+        assert!(validate_http_url("https://example.com/bad url").is_err());
+    }
+}
+
+#[cfg(test)]
+mod receive_response_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+    struct Wire {
+        io: tokio::io::BufReader<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+        server: tokio::task::JoinHandle<Result<()>>,
+        _root: tempfile::TempDir,
+    }
+
+    async fn wire(approval: Option<tokio::sync::mpsc::Sender<Incoming>>, percent: u8) -> Wire {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("received");
+        std::fs::create_dir(&dest).unwrap();
+        let identity = root.path().join("identity");
+        let acceptor = tls(&identity).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done, _) = tokio::sync::mpsc::channel(1);
+        let sessions = Sessions {
+            approval,
+            ..Default::default()
+        };
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            connection(
+                stream,
+                acceptor,
+                "Test".into(),
+                dest,
+                false,
+                false,
+                done,
+                sessions,
+                VisibilityMode::Everyone,
+                None,
+                percent,
+                false,
+            )
+            .await
+        });
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(identity_bundle(&identity).unwrap().cert).unwrap();
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect("ac-dc.local".try_into().unwrap(), stream)
+            .await
+            .unwrap();
+        Wire {
+            io: tokio::io::BufReader::new(stream),
+            server,
+            _root: root,
+        }
+    }
+
+    impl Wire {
+        async fn post(&mut self, path: &str, headers: &str, body: &[u8]) -> u16 {
+            let head = format!(
+                "POST {path} HTTP/1.1\r\n{headers}Content-Length: {}\r\n\r\n",
+                body.len()
+            );
+            self.io.get_mut().write_all(head.as_bytes()).await.unwrap();
+            self.io.get_mut().write_all(body).await.unwrap();
+            self.status().await
+        }
+
+        async fn status(&mut self) -> u16 {
+            let mut line = String::new();
+            let n = tokio::time::timeout(Duration::from_secs(5), self.io.read_line(&mut line))
+                .await
+                .expect("receiver did not answer")
+                .unwrap_or(0);
+            if n == 0 {
+                return 0;
+            }
+            let status = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+            let mut size = 0;
+            loop {
+                line.clear();
+                self.io.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.strip_prefix("Content-Length: ") {
+                    size = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; size];
+            self.io.read_exact(&mut body).await.unwrap();
+            status
+        }
+    }
+
+    fn plist_bytes(value: plist::Value) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        value.to_writer_binary(&mut bytes).unwrap();
+        bytes
+    }
+
+    async fn ask(wire: &mut Wire) {
+        let body = plist_bytes(plist::Value::Dictionary(plist::Dictionary::new()));
+        assert_eq!(wire.post("/Ask", "", &body).await, 200);
+    }
+
+    #[tokio::test]
+    async fn upload_over_the_quota_gets_a_final_413() {
+        let mut wire = wire(None, storage::DEFAULT_MAX_DISK_PERCENT).await;
+        ask(&mut wire).await;
+        let status = wire
+            .post(
+                "/Upload",
+                "Content-Type: application/x-dvzip\r\nTotalBytes: 18446744073709551615\r\n",
+                b"x",
+            )
+            .await;
+        assert_eq!(
+            status, 413,
+            "0 means the connection closed with no response"
+        );
+        wire.server.abort();
+    }
+
+    #[tokio::test]
+    async fn undecodable_upload_gets_a_final_400() {
+        let mut wire = wire(None, storage::DEFAULT_MAX_DISK_PERCENT).await;
+        ask(&mut wire).await;
+        let status = wire
+            .post(
+                "/Upload",
+                "Content-Type: application/x-cpio\r\n",
+                b"not a cpio",
+            )
+            .await;
+        assert_eq!(
+            status, 400,
+            "0 means the connection closed with no response"
+        );
+        assert!(wire.server.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn malformed_ask_gets_a_final_400() {
+        let mut wire = wire(None, storage::DEFAULT_MAX_DISK_PERCENT).await;
+        let status = wire.post("/Ask", "", b"not a plist").await;
+        assert_eq!(
+            status, 400,
+            "0 means the connection closed with no response"
+        );
+        wire.server.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_link_is_refused_before_the_user_is_asked() {
+        let (approval, mut prompts) = tokio::sync::mpsc::channel(4);
+        let mut wire = wire(Some(approval), storage::DEFAULT_MAX_DISK_PERCENT).await;
+        let mut ask = plist::Dictionary::new();
+        ask.insert(
+            "Items".into(),
+            plist::Value::Array(vec![
+                format!("https://example.com/{}", "a".repeat(5000)).into()
+            ]),
+        );
+        ask.insert(
+            "TransferType".into(),
+            plist::Value::Array(vec!["links".into()]),
+        );
+        let status = wire
+            .post("/Ask", "", &plist_bytes(plist::Value::Dictionary(ask)))
+            .await;
+        assert_eq!(status, 400);
+        assert!(
+            prompts.try_recv().is_err(),
+            "the user was asked to approve an unusable link"
+        );
+        wire.server.abort();
+    }
+}
+
+#[cfg(test)]
+mod self_signed_retry_tests {
+    use super::*;
+
+    #[test]
+    fn failed_certificate_write_removes_the_new_key_so_a_retry_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert = dir.path().join("certificate.pem");
+        let key = dir.path().join("key.pem");
+        std::fs::create_dir(&cert).unwrap();
+        assert!(generate_self_signed(&cert, &key).is_err());
+        assert!(!key.exists(), "half pair left behind");
+        std::fs::remove_dir(&cert).unwrap();
+        generate_self_signed(&cert, &key).unwrap();
+        load_and_verify_pair(&cert, &key).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod link_and_identity_tests {
+    use super::*;
+
+    #[test]
+    fn validate_http_url_survives_multibyte_text_at_the_scheme_boundary() {
+        for raw in ["abcdefgé", "abcdefé", "é", "https:/é/x"] {
+            assert!(validate_http_url(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn validate_http_url_requires_a_host_after_userinfo_and_port() {
+        for raw in [
+            "https://:443/",
+            "https://@/",
+            "http://user@:80",
+            "https://[]:80/",
+        ] {
+            assert!(validate_http_url(raw).is_err(), "{raw}");
+        }
+        for raw in [
+            "https://user@example.com:8443/p",
+            "http://[::1]:80/",
+            "https://bücher.de/",
+        ] {
+            assert!(validate_http_url(raw).is_ok(), "{raw}");
+        }
     }
 }
