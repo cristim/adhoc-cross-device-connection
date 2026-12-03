@@ -111,8 +111,12 @@ impl Scanner {
     async fn discover_loop(&self) -> Result<()> {
         let discover = self.adapter.discover_devices().await?;
         pin_mut!(discover);
+        // Track per-device followers in a JoinSet so aborting or dropping
+        // `discover_loop` (e.g. on `clipboard_stop`) cancels all followers.
+        let mut followers = tokio::task::JoinSet::new();
 
         while let Some(evt) = discover.next().await {
+            while followers.try_join_next().is_some() {}
             let AdapterEvent::DeviceAdded(addr) = evt else {
                 continue;
             };
@@ -130,7 +134,7 @@ impl Scanner {
             // One lightweight follower per device so several phones/Macs can
             // announce concurrently.
             let worker = self.worker();
-            tokio::spawn(async move {
+            followers.spawn(async move {
                 pin_mut!(events);
                 while let Some(ev) = events.next().await {
                     if let DeviceEvent::PropertyChanged(DeviceProperty::ManufacturerData(md)) = ev {

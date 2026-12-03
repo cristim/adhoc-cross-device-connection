@@ -185,28 +185,22 @@ pub async fn run_server(
     props.insert("rpVr".into(), "715.2".into());
     props.insert("rpFl".into(), "0x20000".into());
     props.insert("rpHN".into(), "ac-dc".into());
-    // TEST-ONLY: rapportd on a real Mac logs "Ignoring device with no
-    // DeviceAuthTag" and discards our service for lacking `rpAD` (confirmed
-    // live from unmasked rapportd logs). The 2021 Continuity paper (see
-    // docs/clipboard-research.md) reports `rpAD` derives from `rpBA` and the
-    // device IRK through SipHash, without the exact key/input packing or
-    // which variant -- this guesses the crate's default (SipHash-2-4,
-    // 128-bit key, 64-bit output) and truncates to 6 bytes to match the
-    // real Mac's own `_companion-link` TXT record on this LAN (`rpAD` is
-    // 6 bytes there too). Unconfirmed whether this is close enough for
-    // rapportd to accept, or just enough to stop discarding us outright;
-    // testing for the latter first.
-    if let Some(addr_bytes) = ble_addr
-        .as_deref()
-        .map(|ba| {
-            ba.split(':')
-                .filter_map(|b| u8::from_str_radix(b, 16).ok())
-                .collect::<Vec<u8>>()
-        })
-        .filter(|b| b.len() == 6)
-    {
-        let hash = siphasher::sip::SipHasher::new_with_key(&identity.device_irk).hash(&addr_bytes);
-        props.insert("rpAD".into(), hex::encode(&hash.to_be_bytes()[..6]));
+    // Skip `rpAD` when `device_irk` is unset (all zeros, e.g. SessionPaired
+    // identities from `ac-dc pair`).
+    if identity.device_irk != [0u8; 16] {
+        if let Some(addr_bytes) = ble_addr
+            .as_deref()
+            .map(|ba| {
+                ba.split(':')
+                    .filter_map(|b| u8::from_str_radix(b, 16).ok())
+                    .collect::<Vec<u8>>()
+            })
+            .filter(|b| b.len() == 6)
+        {
+            let hash =
+                siphasher::sip::SipHasher::new_with_key(&identity.device_irk).hash(&addr_bytes);
+            props.insert("rpAD".into(), hex::encode(&hash.to_be_bytes()[..6]));
+        }
     }
     if let Some(ba) = ble_addr {
         props.insert("rpBA".into(), ba);
@@ -329,13 +323,7 @@ fn seal_handoff_tlv(key: &HandoffKey, activity_hash: [u8; 7], counter: u16) -> R
         activity_hash,
         flags: HandoffFlags::from_byte(HANDOFF_FLAGS),
     };
-    let mut tlv = HandoffBle::seal(&key.key, counter.to_le_bytes(), &payload)?;
-    // TEST-ONLY: real Mac adverts carry a trailing Nearby Info (0x10)
-    // TLV after Handoff; ours never did. Appending a just-captured real
-    // one verbatim (its auth tag's derivation isn't published) to see if
-    // presence alone is what gates sharingd's type-12 dispatch.
-    tlv.extend_from_slice(&hex::decode("1006441dd6b94f08").unwrap());
-    Ok(tlv)
+    HandoffBle::seal(&key.key, counter.to_le_bytes(), &payload)
 }
 
 /// Logs `tlv` and (re)spawns the BLE broadcast task, replacing (and thereby
@@ -386,6 +374,23 @@ fn spawn_wl_paste_watch() -> Result<(
     Ok((child, lines))
 }
 
+const RESPAWN_INITIAL_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
+const RESPAWN_MAX_BACKOFF: std::time::Duration = std::time::Duration::from_secs(30);
+const RESPAWN_HEALTHY_UPTIME: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn next_respawn_backoff(
+    current: std::time::Duration,
+    lived: std::time::Duration,
+) -> (std::time::Duration, std::time::Duration) {
+    let wait = if lived >= RESPAWN_HEALTHY_UPTIME {
+        RESPAWN_INITIAL_BACKOFF
+    } else {
+        current
+    };
+    let next = (wait.saturating_mul(2)).min(RESPAWN_MAX_BACKOFF);
+    (wait, next)
+}
+
 /// Watch Wayland clipboard changes via `wl-paste --watch` and broadcast
 /// encrypted `0x0c` BLE Handoff advertisements when the local user copies.
 pub async fn run_clipboard_broadcaster(
@@ -402,18 +407,12 @@ pub async fn run_clipboard_broadcaster(
     }
 
     let (mut child, mut lines) = spawn_wl_paste_watch()?;
+    let mut spawned_at = tokio::time::Instant::now();
+    let mut respawn_backoff = RESPAWN_INITIAL_BACKOFF;
 
     // Held only so replacing or dropping it aborts the advert.
     let mut _adv_task: Option<AbortOnDrop> = None;
     let mut counter: u16 = rand::random();
-    // A real Mac keeps re-broadcasting its presence on a timer, independent
-    // of any new copy (confirmed: its nearby-action counter increments on
-    // every refresh even when content hasn't changed). Our own advert's
-    // registration is bounded (`advertise::broadcast`'s cap is 3600s) and
-    // only re-armed on a fresh local copy; without this, a quiet stretch
-    // between copies let the advert silently expire and stop broadcasting
-    // entirely -- indistinguishable from "the Mac just isn't connecting"
-    // until `busctl`'s `ActiveInstances` caught it reading 0.
     let mut keepalive = tokio::time::interval(std::time::Duration::from_secs(1800));
     keepalive.tick().await; // the first tick fires immediately; skip it
     let mut last_activity: Option<[u8; 7]> = None;
@@ -421,16 +420,18 @@ pub async fn run_clipboard_broadcaster(
     loop {
         tokio::select! {
             line = lines.next_line() => {
-                // A closed pipe (the child exited) must not end Linux -> Mac
-                // broadcasting for the rest of the daemon's lifetime -- seen
-                // live: the watcher going quiet with no error, no exit log,
-                // and no further copies ever broadcast again until the whole
-                // daemon was restarted by hand. Respawn instead of returning.
                 if line?.is_none() {
-                    tracing::warn!("wl-paste --watch exited (EOF on its stdout); respawning");
+                    let (wait, next) = next_respawn_backoff(respawn_backoff, spawned_at.elapsed());
+                    respawn_backoff = next;
+                    tracing::warn!(
+                        backoff_secs = wait.as_secs(),
+                        "wl-paste --watch exited (EOF on its stdout); respawning after backoff"
+                    );
+                    tokio::time::sleep(wait).await;
                     let (new_child, new_lines) = spawn_wl_paste_watch()?;
                     child = new_child;
                     lines = new_lines;
+                    spawned_at = tokio::time::Instant::now();
                     continue;
                 }
                 // Re-pick every time: the Mac can rotate its active key
@@ -482,6 +483,7 @@ pub async fn run_clipboard_broadcaster(
                             Ok((new_child, new_lines)) => {
                                 child = new_child;
                                 lines = new_lines;
+                                spawned_at = tokio::time::Instant::now();
                             }
                             Err(e) => {
                                 tracing::warn!(error = %format!("{e:#}"), "failed to respawn wl-paste --watch");
@@ -579,14 +581,30 @@ mod tests {
             mdns,
             fullname: "first._acdc-test._tcp.local.".to_string(),
         });
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        // The worker thread has exited on drop, so its command channel is
-        // disconnected: a further command on the same handle must fail
-        // instead of silently being accepted by a still-running worker.
-        assert!(
-            probe.register(make_svc("second", 12346)).is_err(),
-            "the mDNS worker must be stopped once MdnsRegistration is dropped"
-        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while probe.register(make_svc("second", 12346)).is_ok() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the mDNS worker must be stopped once MdnsRegistration is dropped"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn respawn_backoff_grows_caps_and_resets_after_healthy_uptime() {
+        use std::time::Duration;
+        let short = Duration::from_millis(50);
+        let (w1, n1) = next_respawn_backoff(RESPAWN_INITIAL_BACKOFF, short);
+        assert_eq!(w1, Duration::from_secs(1));
+        let (w2, n2) = next_respawn_backoff(n1, short);
+        assert_eq!(w2, Duration::from_secs(2));
+        let (w3, n3) = next_respawn_backoff(n2, short);
+        assert_eq!(w3, Duration::from_secs(4));
+        let (_, capped) = next_respawn_backoff(Duration::from_secs(20), short);
+        assert_eq!(capped, RESPAWN_MAX_BACKOFF);
+        let (reset, _) = next_respawn_backoff(n3, RESPAWN_HEALTHY_UPTIME);
+        assert_eq!(reset, RESPAWN_INITIAL_BACKOFF);
     }
 
     #[tokio::test]

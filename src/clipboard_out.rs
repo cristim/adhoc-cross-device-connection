@@ -202,13 +202,19 @@ fn is_sensitive(mimes: &[&str]) -> bool {
     mimes.contains(&PASSWORD_MANAGER_MIME)
 }
 
-/// Digest of the bytes the Mac pull put on the clipboard (the representation `copy_pasteboard` writes).
-pub fn written_digest(pb: &Pasteboard) -> Option<[u8; 32]> {
-    plan_copy(pb).map(|plan| Sha256::digest(&pb.items[plan.index].data).into())
+/// Deduplication identity for Mac pulls: effective output MIME (`None` for all
+/// plain-text representations so equivalent text UTIs still dedupe) plus the
+/// SHA-256 digest of the selected bytes.
+pub fn pull_dedupe_key(pb: &Pasteboard) -> Option<(Option<String>, [u8; 32])> {
+    plan_copy(pb).map(|plan| {
+        let digest = Sha256::digest(&pb.items[plan.index].data).into();
+        (plan.mime, digest)
+    })
 }
 
-/// Digest of a [`read_clipboard`] board, comparable to [`written_digest`]: only the first
-/// item's bytes, since `read_clipboard` rebuilds the board from one text or image read.
+/// Digest of a [`read_clipboard`] board, comparable to the digest returned by
+/// [`pull_dedupe_key`]: only the first item's bytes, since `read_clipboard`
+/// rebuilds the board from one text or image read.
 pub fn read_digest(pb: &Pasteboard) -> Option<[u8; 32]> {
     pb.items.first().map(|i| Sha256::digest(&i.data).into())
 }
@@ -570,8 +576,9 @@ esac"#,
         let reread = read_with_script(FAKE_TEXT, Duration::from_secs(5))
             .await
             .unwrap();
-        assert!(written_digest(&mac).is_some());
-        assert_eq!(written_digest(&mac), read_digest(&reread));
+        let written = pull_dedupe_key(&mac).map(|(_, d)| d);
+        assert!(written.is_some());
+        assert_eq!(written, read_digest(&reread));
     }
 
     #[test]

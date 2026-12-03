@@ -22,11 +22,12 @@ pub struct AutoConfig {
     pub notify: bool,
 }
 
-/// True when a just-fetched pull's content digest matches the digest of
-/// whatever we last actually landed on the clipboard from the Mac. An empty
-/// or not-yet-known digest on either side never counts as a duplicate, so
-/// the very first pull (and an empty pasteboard) always proceeds.
-fn is_duplicate_pull(incoming: Option<[u8; 32]>, last_landed: Option<[u8; 32]>) -> bool {
+type PullKey = (Option<String>, [u8; 32]);
+
+/// True when a just-fetched pull's effective output MIME and content digest
+/// match whatever we last actually landed on the clipboard from the Mac. An
+/// empty or not-yet-known key on either side never counts as a duplicate.
+fn is_duplicate_pull(incoming: Option<&PullKey>, last_landed: Option<&PullKey>) -> bool {
     incoming.is_some() && incoming == last_landed
 }
 
@@ -142,7 +143,7 @@ pub async fn run_with_reporter(
     // overwrite race this dedupe exists to close: a local copy made between
     // two Mac-originated re-adverts of the same old content would clear the
     // shared guard, making the old content look "new" again on the next pull.
-    let last_landed_from_mac: Arc<Mutex<Option<[u8; 32]>>> = Arc::new(Mutex::new(None));
+    let last_landed_from_mac: Arc<Mutex<Option<PullKey>>> = Arc::new(Mutex::new(None));
     let observed_key_id = active_key_id.clone();
     let process = async {
         while let Some(event) = rx.recv().await {
@@ -176,28 +177,34 @@ pub async fn run_with_reporter(
                     })
                     .await?;
                 let board = session.fetch_pasteboard().await?;
-                let incoming_digest = clipboard_out::written_digest(&board);
-                // The Mac re-broadcasts its "clipboard available" advert on a
-                // timer that has nothing to do with a real copy: its rotating
-                // nearby-action counter changes even when the pasteboard
-                // content hasn't, so `scan.rs`'s (counter, activity) dedupe
-                // alone can't tell a repeat from a new copy. Compare against
-                // what we actually landed last time; a repeat must not
-                // re-overwrite a genuinely new local copy made in between.
-                if is_duplicate_pull(incoming_digest, *last_landed_from_mac.lock().await) {
+                let incoming_key = clipboard_out::pull_dedupe_key(&board);
+                let last_key = last_landed_from_mac.lock().await.clone();
+                if is_duplicate_pull(incoming_key.as_ref(), last_key.as_ref()) {
                     tracing::debug!(
                         device = %event.device,
                         "duplicate clipboard content pulled from Mac; not re-copying"
                     );
+                    report_status(
+                        status_tx.as_ref(),
+                        ClipboardStatus {
+                            available: true,
+                            state: "synced".into(),
+                            last_item_kind: None,
+                            last_error: None,
+                        },
+                    )
+                    .await;
                     return anyhow::Ok(());
                 }
                 let outcome = clipboard_out::copy_pasteboard(&board)?;
-                // Only a write that actually reached the clipboard can echo
-                // back to the Mac; a failed write (the `?` above) must not
-                // leave a stale digest suppressing a later, genuine local copy.
-                *pull_echo.lock().await = incoming_digest;
-                *last_landed_from_mac.lock().await = incoming_digest;
+                // Update echo suppression and dedupe memory only when a copy
+                // actually landed, so an empty pasteboard does not wipe the
+                // echo guard for a still-unprocessed prior pull.
                 if let Some(out) = outcome {
+                    if let Some((_, digest)) = incoming_key.as_ref() {
+                        *pull_echo.lock().await = Some(*digest);
+                    }
+                    *last_landed_from_mac.lock().await = incoming_key;
                     tracing::info!(
                         bytes = out.bytes,
                         copied = out.spawned,
@@ -304,28 +311,57 @@ mod tests {
 
     #[test]
     fn repeat_of_the_last_landed_digest_is_a_duplicate() {
-        let d = [7u8; 32];
-        assert!(is_duplicate_pull(Some(d), Some(d)));
+        let key = (None, [7u8; 32]);
+        assert!(is_duplicate_pull(Some(&key), Some(&key)));
     }
 
     #[test]
-    fn a_different_digest_is_not_a_duplicate() {
-        let a = [1u8; 32];
-        let b = [2u8; 32];
-        assert!(!is_duplicate_pull(Some(a), Some(b)));
+    fn a_different_digest_or_mime_is_not_a_duplicate() {
+        let a = (None, [1u8; 32]);
+        let b = (None, [2u8; 32]);
+        let octet = (Some("application/octet-stream".into()), [1u8; 32]);
+        assert!(!is_duplicate_pull(Some(&a), Some(&b)));
+        assert!(!is_duplicate_pull(Some(&a), Some(&octet)));
+    }
+
+    #[test]
+    fn equivalent_text_utis_produce_the_same_pull_dedupe_key() {
+        use crate::companion_client::{Pasteboard, PasteboardItem};
+        let utf8 = Pasteboard {
+            items: vec![PasteboardItem {
+                uti: "public.utf8-plain-text".into(),
+                data: b"hello".to_vec(),
+            }],
+        };
+        let plain = Pasteboard {
+            items: vec![PasteboardItem {
+                uti: "public.plain-text".into(),
+                data: b"hello".to_vec(),
+            }],
+        };
+        let binary = Pasteboard {
+            items: vec![PasteboardItem {
+                uti: "public.data".into(),
+                data: b"hello".to_vec(),
+            }],
+        };
+        let k_utf8 = clipboard_out::pull_dedupe_key(&utf8);
+        let k_plain = clipboard_out::pull_dedupe_key(&plain);
+        let k_binary = clipboard_out::pull_dedupe_key(&binary);
+        assert!(is_duplicate_pull(k_utf8.as_ref(), k_plain.as_ref()));
+        assert!(!is_duplicate_pull(k_utf8.as_ref(), k_binary.as_ref()));
     }
 
     #[test]
     fn the_first_ever_pull_is_never_a_duplicate() {
-        assert!(!is_duplicate_pull(Some([1u8; 32]), None));
+        let a = (None, [1u8; 32]);
+        assert!(!is_duplicate_pull(Some(&a), None));
     }
 
     #[test]
     fn an_empty_pasteboard_is_never_a_duplicate() {
-        // `written_digest` returns `None` for an empty pasteboard; it must
-        // still reach `copy_pasteboard` so the existing "nothing to copy"
-        // warning fires, not be silently swallowed as a repeat.
+        let a = (None, [9u8; 32]);
         assert!(!is_duplicate_pull(None, None));
-        assert!(!is_duplicate_pull(None, Some([9u8; 32])));
+        assert!(!is_duplicate_pull(None, Some(&a)));
     }
 }
