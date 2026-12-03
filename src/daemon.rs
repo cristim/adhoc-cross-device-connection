@@ -274,7 +274,13 @@ impl Default for DaemonConfig {
 
 struct State {
     receive_task: Option<tokio::task::JoinHandle<()>>,
+    receive_cancel: Option<watch::Sender<bool>>,
+    receive_run: u64,
+    receive_stopping: bool,
     send_task: Option<tokio::task::JoinHandle<()>>,
+    send_cancel: Option<watch::Sender<bool>>,
+    send_run: u64,
+    send_stopping: bool,
     send_progress_task: Option<tokio::task::AbortHandle>,
     clipboard_task: Option<tokio::task::JoinHandle<()>>,
     clipboard_reporter: Option<tokio::task::JoinHandle<()>>,
@@ -302,7 +308,13 @@ impl State {
         let (radio_ready_tx, _radio_ready_rx) = watch::channel(false);
         Arc::new(Mutex::new(Self {
             receive_task: None,
+            receive_cancel: None,
+            receive_run: 0,
+            receive_stopping: false,
             send_task: None,
+            send_cancel: None,
+            send_run: 0,
+            send_stopping: false,
             send_progress_task: None,
             clipboard_task: None,
             clipboard_reporter: None,
@@ -609,6 +621,9 @@ async fn start_receive(state: Arc<Mutex<State>>, request: Request) -> Reply {
     if mode != ReceiveMode::Always && !airdrop::RECEIVE_SECONDS.contains(&seconds) {
         return err_reply(&s, airdrop::receive_seconds_error());
     }
+    if s.receive_stopping {
+        return err_reply(&s, "receive window is stopping; retry shortly");
+    }
     if s.receive_task.as_ref().is_some_and(|t| !t.is_finished()) {
         return ok_reply(&s, "already receiving", None);
     }
@@ -637,6 +652,10 @@ async fn start_receive(state: Arc<Mutex<State>>, request: Request) -> Reply {
 
     let ops = s.ops.clone();
     let task_state = state.clone();
+    s.receive_run += 1;
+    let my_run = s.receive_run;
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    s.receive_cancel = Some(cancel_tx);
     s.receive_task = Some(tokio::spawn(async move {
         let lease_seconds = if mode == ReceiveMode::Always {
             ops.always_window_seconds()
@@ -644,9 +663,21 @@ async fn start_receive(state: Arc<Mutex<State>>, request: Request) -> Reply {
             seconds
         };
         let result = async {
-            let mut radio = ops.start_radio(lease_seconds).await?;
+            let mut radio = tokio::select! {
+                _ = wait_cancelled(&mut cancel_rx) => return Ok(()),
+                res = ops.start_radio(lease_seconds) => res?,
+            };
+            if *cancel_rx.borrow() {
+                radio.stop().await;
+                return Ok(());
+            }
             {
                 let mut st = task_state.lock().await;
+                if st.receive_run != my_run {
+                    drop(st);
+                    radio.stop().await;
+                    return Ok(());
+                }
                 st.radio_starting = false;
                 st.snapshot.radio = RadioState {
                     ready: true,
@@ -661,6 +692,8 @@ async fn start_receive(state: Arc<Mutex<State>>, request: Request) -> Reply {
                 &*ops,
                 &mut *radio,
                 task_state.clone(),
+                my_run,
+                &mut cancel_rx,
                 mode,
                 lease_seconds,
                 ble_wake,
@@ -679,10 +712,14 @@ async fn start_receive(state: Arc<Mutex<State>>, request: Request) -> Reply {
         .await;
 
         let mut st = task_state.lock().await;
+        if st.receive_run != my_run {
+            return;
+        }
         st.radio_starting = false;
         let _ = st.radio_ready_tx.send(false);
         st.pending = None;
         st.receive_task = None;
+        st.receive_cancel = None;
         st.snapshot.contacts_only = false;
         st.snapshot.window = None;
         st.snapshot.radio = RadioState {
@@ -707,6 +744,8 @@ async fn run_receive_loop(
     ops: &dyn ServiceOps,
     radio: &mut dyn RadioHandle,
     task_state: Arc<Mutex<State>>,
+    my_run: u64,
+    cancel_rx: &mut watch::Receiver<bool>,
     mode: ReceiveMode,
     lease_seconds: u64,
     ble_wake: bool,
@@ -722,6 +761,9 @@ async fn run_receive_loop(
     tick.tick().await;
 
     loop {
+        if *cancel_rx.borrow() {
+            return Ok(());
+        }
         let (approval_tx, mut approval_rx) = mpsc::channel(8);
         let receive = ops.run_airdrop(airdrop::Config {
             radio_managed: true,
@@ -748,9 +790,13 @@ async fn run_receive_loop(
 
         let iter_res = loop {
             tokio::select! {
+                _ = wait_cancelled(cancel_rx) => return Ok(()),
                 result = &mut receive => break result,
                 Some(incoming) = approval_rx.recv() => {
                     let mut st = task_state.lock().await;
+                    if st.receive_run != my_run {
+                        return Ok(());
+                    }
                     let id = st.alloc_pending_id();
                     st.pending = Some(Pending {
                         id,
@@ -762,6 +808,9 @@ async fn run_receive_loop(
                 }
                 _ = tick.tick(), if mode == ReceiveMode::Timed => {
                     let mut st = task_state.lock().await;
+                    if st.receive_run != my_run {
+                        return Ok(());
+                    }
                     if let Some(w) = st.snapshot.window.as_mut() {
                         if let Some(rem) = w.remaining_seconds.as_mut() {
                             *rem = rem.saturating_sub(1);
@@ -778,6 +827,9 @@ async fn run_receive_loop(
         // offering an action that cannot succeed.
         {
             let mut st = task_state.lock().await;
+            if st.receive_run != my_run {
+                return Ok(());
+            }
             if st.pending.is_some() {
                 st.pending = None;
                 st.publish();
@@ -788,17 +840,56 @@ async fn run_receive_loop(
         if mode != ReceiveMode::Always {
             return Ok(());
         }
-        radio.renew().await?;
+        tokio::select! {
+            _ = wait_cancelled(cancel_rx) => return Ok(()),
+            res = radio.renew() => res?,
+        }
     }
 }
 
-async fn stop(state: Arc<Mutex<State>>) -> Reply {
-    let mut s = state.lock().await;
-    if let Some(task) = s.receive_task.take() {
-        task.abort();
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            return;
+        }
     }
-    s.radio_starting = false;
-    let _ = s.radio_ready_tx.send(false);
+}
+
+/// Bounded teardown wait so `radio.stop().await` finishes before replying
+/// without exceeding `CTL_TIMEOUT` (5s).
+const TEARDOWN_WAIT: Duration = Duration::from_secs(3);
+
+async fn stop(state: Arc<Mutex<State>>) -> Reply {
+    let (cancel, task) = {
+        let mut s = state.lock().await;
+        s.receive_run += 1;
+        let cancel = s.receive_cancel.take();
+        let task = s.receive_task.take();
+        if task.is_some() {
+            s.receive_stopping = true;
+        }
+        s.radio_starting = false;
+        let _ = s.radio_ready_tx.send(false);
+        s.pending = None;
+        (cancel, task)
+    };
+    if let Some(cancel) = cancel {
+        let _ = cancel.send(true);
+    }
+    let had_task = task.is_some();
+    if let Some(mut task) = task {
+        if tokio::time::timeout(TEARDOWN_WAIT, &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+    let mut s = state.lock().await;
+    if had_task {
+        s.receive_stopping = false;
+    }
     s.pending = None;
     s.snapshot.contacts_only = false;
     s.snapshot.window = None;
@@ -813,12 +904,35 @@ async fn stop(state: Arc<Mutex<State>>) -> Reply {
 }
 
 async fn cancel_send(state: Arc<Mutex<State>>) -> Reply {
-    let mut s = state.lock().await;
-    if let Some(task) = s.send_task.take() {
-        task.abort();
+    let (cancel, task) = {
+        let mut s = state.lock().await;
+        s.send_run += 1;
+        let cancel = s.send_cancel.take();
+        let task = s.send_task.take();
+        if task.is_some() {
+            s.send_stopping = true;
+        }
+        if let Some(progress) = s.send_progress_task.take() {
+            progress.abort();
+        }
+        (cancel, task)
+    };
+    if let Some(cancel) = cancel {
+        let _ = cancel.send(true);
     }
-    if let Some(progress) = s.send_progress_task.take() {
-        progress.abort();
+    let had_task = task.is_some();
+    if let Some(mut task) = task {
+        if tokio::time::timeout(TEARDOWN_WAIT, &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+    let mut s = state.lock().await;
+    if had_task {
+        s.send_stopping = false;
     }
     s.snapshot.active_transfer = None;
     s.publish();
@@ -876,6 +990,9 @@ const DISCOVER_SECONDS: u64 = DISCOVER_WORST_CASE.as_secs();
 async fn discover(state: Arc<Mutex<State>>) -> Reply {
     let (ops, identity) = {
         let s = state.lock().await;
+        if s.receive_stopping {
+            return err_reply(&s, "receive window is stopping; retry shortly");
+        }
         (s.ops.clone(), s.cfg.identity.clone())
     };
     let reused_radio = wait_for_active_radio(&state).await.unwrap_or(false);
@@ -936,6 +1053,9 @@ async fn start_send(state: Arc<Mutex<State>>, request: Request) -> Reply {
     let links = request.links;
 
     let mut s = state.lock().await;
+    if s.send_stopping {
+        return err_reply(&s, "previous send is stopping; retry shortly");
+    }
     if s.send_task.as_ref().is_some_and(|t| !t.is_finished()) {
         return err_reply(&s, "another send is already active");
     }
@@ -951,20 +1071,39 @@ async fn start_send(state: Arc<Mutex<State>>, request: Request) -> Reply {
     });
 
     let task_state = state.clone();
+    s.send_run += 1;
+    let my_run = s.send_run;
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    s.send_cancel = Some(cancel_tx);
     s.send_task = Some(tokio::spawn(async move {
-        let reused_radio = wait_for_active_radio(&task_state).await.unwrap_or(false);
+        let reused_radio = tokio::select! {
+            _ = wait_cancelled(&mut cancel_rx) => return,
+            r = wait_for_active_radio(&task_state) => r.unwrap_or(false),
+        };
         let result = async {
             let mut owned_radio = if reused_radio {
                 None
             } else {
-                Some(ops.start_radio(600).await?)
+                Some(tokio::select! {
+                    _ = wait_cancelled(&mut cancel_rx) => return Ok(String::new()),
+                    res = ops.start_radio(600) => res?,
+                })
             };
+            if *cancel_rx.borrow() {
+                if let Some(mut handle) = owned_radio.take() {
+                    handle.stop().await;
+                }
+                return Ok(String::new());
+            }
             let (prog_tx, mut prog_rx) = watch::channel((0u64, 0u64));
             let prog_state = task_state.clone();
             let prog_task = tokio::spawn(async move {
                 while prog_rx.changed().await.is_ok() {
                     let (sent, total) = *prog_rx.borrow_and_update();
                     let mut st = prog_state.lock().await;
+                    if st.send_run != my_run {
+                        break;
+                    }
                     if let Some(active) = st.snapshot.active_transfer.as_mut() {
                         active.sent_bytes = sent;
                         active.total_bytes = Some(total);
@@ -972,13 +1111,25 @@ async fn start_send(state: Arc<Mutex<State>>, request: Request) -> Reply {
                     st.publish();
                 }
             });
-            // `cancel_send` aborts this alongside `send_task`, so a cancelled
-            // send's stale progress updates cannot land on a later send that
-            // reuses the same `active_transfer` slot.
-            task_state.lock().await.send_progress_task = Some(prog_task.abort_handle());
-            let send_res = ops
-                .send_transfer(&host, port, &identity, &name, files, links, prog_tx)
-                .await;
+            {
+                let mut st = task_state.lock().await;
+                if st.send_run != my_run {
+                    prog_task.abort();
+                    drop(st);
+                    if let Some(mut handle) = owned_radio.take() {
+                        handle.stop().await;
+                    }
+                    return Ok(String::new());
+                }
+                st.send_progress_task = Some(prog_task.abort_handle());
+            }
+            let send_res = tokio::select! {
+                _ = wait_cancelled(&mut cancel_rx) => {
+                    prog_task.abort();
+                    Ok(String::new())
+                }
+                res = ops.send_transfer(&host, port, &identity, &name, files, links, prog_tx) => res,
+            };
             let _ = prog_task.await;
             if let Some(mut handle) = owned_radio.take() {
                 handle.stop().await;
@@ -988,8 +1139,12 @@ async fn start_send(state: Arc<Mutex<State>>, request: Request) -> Reply {
         .await;
 
         let mut st = task_state.lock().await;
+        if st.send_run != my_run {
+            return;
+        }
         st.snapshot.active_transfer = None;
         st.send_task = None;
+        st.send_cancel = None;
         st.send_progress_task = None;
         if let Err(e) = result {
             let msg = format!("{e:#}");
@@ -2043,5 +2198,24 @@ mod tests {
             "unexpected error: {error:#}"
         );
         mute.abort();
+    }
+
+    #[tokio::test]
+    async fn stop_waits_for_radio_teardown_before_replying() {
+        let ops = Arc::new(MockOps::new());
+        let state = test_state(ops.clone());
+
+        let mut req = request("receive");
+        req.mode = Some(ReceiveMode::Always);
+        assert!(start_receive(state.clone(), req).await.ok);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!ops.radio_stopped.load(Ordering::SeqCst));
+
+        let reply = stop(state.clone()).await;
+        assert!(reply.ok);
+        assert!(
+            ops.radio_stopped.load(Ordering::SeqCst),
+            "stop replied before radio.stop() completed"
+        );
     }
 }

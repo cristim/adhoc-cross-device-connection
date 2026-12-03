@@ -20,6 +20,9 @@ use tokio::{
 pub const DEFAULT_SOCKET: &str = "/run/ac-dc/radio.sock";
 const RADIO_READY_TIMEOUT: Duration = Duration::from_secs(10);
 const RADIO_STOP_GRACE: Duration = Duration::from_secs(1);
+const MAX_REQUEST_BYTES: usize = 4096;
+const MAX_ACTIVE_CLIENTS: usize = 16;
+const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -202,12 +205,18 @@ async fn run_with_backend(socket: PathBuf, backend: Arc<dyn RadioBackend>) -> Re
     }
 
     let lease: LeaseSlot = Arc::new(Mutex::new(None));
+    let clients = Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_CLIENTS));
     tracing::info!(path = %socket.display(), "ac-dc radio daemon listening");
     loop {
         let (stream, _) = listener.accept().await?;
+        let Ok(permit) = clients.clone().try_acquire_owned() else {
+            tracing::warn!("rejecting radio broker client: too many active connections");
+            continue;
+        };
         let backend = backend.clone();
         let lease = lease.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(e) = handle_client(stream, backend, lease).await {
                 tracing::debug!(error = %e, "radio client disconnected");
             }
@@ -253,6 +262,41 @@ async fn handle_client(
     result
 }
 
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>> {
+    let mut buf = Vec::new();
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            ensure!(
+                buf.len() + pos < max_bytes,
+                "radio daemon request exceeds {max_bytes} bytes"
+            );
+            buf.extend_from_slice(&chunk[..=pos]);
+            reader.consume(pos + 1);
+            break;
+        }
+        ensure!(
+            buf.len() + chunk.len() <= max_bytes,
+            "radio daemon request exceeds {max_bytes} bytes"
+        );
+        buf.extend_from_slice(chunk);
+        let len = chunk.len();
+        reader.consume(len);
+    }
+    Ok(Some(
+        String::from_utf8(buf).context("radio daemon request is not valid UTF-8")?,
+    ))
+}
+
 async fn serve_client(
     stream: UnixStream,
     backend: Arc<dyn RadioBackend>,
@@ -261,14 +305,23 @@ async fn serve_client(
 ) -> Result<()> {
     let (read, mut write) = stream.into_split();
     let mut reader = BufReader::new(read);
-    let mut line = String::new();
 
     loop {
-        line.clear();
-        let n = reader.read_line(&mut line).await?;
-        if n == 0 {
+        // Lease owners legitimately stay idle between `start` and `renew`/`stop`;
+        // non-owners (and partial frames once bytes start arriving) get a short
+        // deadline so slowloris clients cannot pin broker connection slots.
+        if owned.is_some() && reader.fill_buf().await?.is_empty() {
             return Ok(());
         }
+        let Some(line) = tokio::time::timeout(
+            IDLE_READ_TIMEOUT,
+            read_bounded_line(&mut reader, MAX_REQUEST_BYTES),
+        )
+        .await
+        .context("radio daemon request read timed out")??
+        else {
+            return Ok(());
+        };
         let req: RadioRequest =
             serde_json::from_str(line.trim()).context("invalid radio daemon request")?;
         let reply = match req.op.as_str() {
@@ -689,6 +742,25 @@ mod tests {
         let reply = raw_op(&mut other, "renew").await;
         assert!(!reply.ok, "non-owner renew accepted: {}", reply.message);
         assert_eq!(renewed.load(Ordering::SeqCst), 0);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_request_frame_is_rejected_and_releases_lease() {
+        let backend = Arc::new(MockBackend::default());
+        let stopped = backend.stopped.clone();
+        let (_dir, socket, srv) = serve(backend).await;
+
+        let mut client = RemoteRadioClient::connect_and_start(&socket, 60)
+            .await
+            .unwrap();
+        let oversized = vec![b'a'; MAX_REQUEST_BYTES + 128];
+        let _ = client.write.write_all(&oversized).await;
+
+        assert!(
+            wait_for(&stopped).await,
+            "lease leaked after oversized request frame"
+        );
         srv.abort();
     }
 }
