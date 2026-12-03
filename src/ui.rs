@@ -9,12 +9,7 @@ use gpui::{
     WindowBounds, WindowOptions,
 };
 use gpui_platform::application;
-use std::{
-    path::PathBuf,
-    rc::Rc,
-    sync::{atomic::AtomicBool, atomic::Ordering, mpsc, Arc},
-    time::Duration,
-};
+use std::{path::PathBuf, rc::Rc, sync::mpsc, time::Duration};
 
 actions!(ac_dc, [Quit]);
 
@@ -113,9 +108,8 @@ fn apply_snapshot(
     snap: &DaemonSnapshot,
     last_pending: &mut Option<(String, Vec<String>, usize, u64)>,
     last_active_send: &mut bool,
-    active_send_flag: &AtomicBool,
+    last_send_succeeded: &mut Option<u64>,
     events: &mpsc::Sender<Event>,
-    suppress_finished: &AtomicBool,
 ) {
     let _ = events.send(Event::Radio(format_radio_banner(snap)));
     let pending = snap
@@ -139,14 +133,12 @@ fn apply_snapshot(
         *last_pending = pending;
     }
     let active_now = snap.active_transfer.is_some();
-    active_send_flag.store(active_now, Ordering::SeqCst);
+    let confirmed_finish =
+        matches!(*last_send_succeeded, Some(prev) if snap.last_send_succeeded > prev);
+    *last_send_succeeded = Some(snap.last_send_succeeded);
     if let Some(err) = snap.last_error.as_ref() {
-        suppress_finished.store(false, Ordering::SeqCst);
         let _ = events.send(Event::Status(format!("Error: {err}")));
     } else if let Some(t) = snap.active_transfer.as_ref() {
-        if !*last_active_send {
-            suppress_finished.store(false, Ordering::SeqCst);
-        }
         let msg = match t.total_bytes {
             Some(total) if total > 0 => format!(
                 "Sending to {}: {:.1} / {:.1} MiB ({}%)",
@@ -158,24 +150,19 @@ fn apply_snapshot(
             _ => format!("Preparing transfer for {}…", t.target),
         };
         let _ = events.send(Event::Status(msg));
-    } else if *last_active_send && !suppress_finished.swap(false, Ordering::SeqCst) {
-        // The send just ended without an error; otherwise the last "Sending…"
-        // status would stay on screen forever. A user-initiated cancel
-        // already announced its own status and sets the flag we just read.
+    } else if confirmed_finish {
         let _ = events.send(Event::Status("Send finished".into()));
+    } else if *last_active_send {
+        let _ = events.send(Event::Status("Send cancelled".into()));
     }
     *last_active_send = active_now;
 }
 
-async fn subscribe_loop(
-    socket: PathBuf,
-    events: mpsc::Sender<Event>,
-    active_send: Arc<AtomicBool>,
-    suppress_finished: Arc<AtomicBool>,
-) {
+async fn subscribe_loop(socket: PathBuf, events: mpsc::Sender<Event>) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let mut last_pending: Option<(String, Vec<String>, usize, u64)> = None;
     let mut last_active_send = false;
+    let mut last_send_succeeded: Option<u64> = None;
     loop {
         if let Ok(mut stream) = tokio::net::UnixStream::connect(&socket).await {
             if stream.write_all(b"{\"op\":\"subscribe\"}\n").await.is_ok() {
@@ -190,15 +177,21 @@ async fn subscribe_loop(
                             &snap,
                             &mut last_pending,
                             &mut last_active_send,
-                            &active_send,
+                            &mut last_send_succeeded,
                             &events,
-                            &suppress_finished,
                         );
                     }
                     line.clear();
                 }
             }
         }
+        if last_active_send {
+            let _ = events.send(Event::Status(
+                "Daemon connection lost; transfer status unconfirmed".into(),
+            ));
+            last_active_send = false;
+        }
+        last_send_succeeded = None;
         let _ = events.send(Event::Radio("Daemon unavailable".into()));
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
@@ -217,14 +210,7 @@ async fn engine(
     socket: PathBuf,
 ) {
     let mut browsing: Option<tokio::task::JoinHandle<()>> = None;
-    let active_send = Arc::new(AtomicBool::new(false));
-    let suppress_finished = Arc::new(AtomicBool::new(false));
-    let sub_task = tokio::spawn(subscribe_loop(
-        socket.clone(),
-        events.clone(),
-        active_send.clone(),
-        suppress_finished.clone(),
-    ));
+    let sub_task = tokio::spawn(subscribe_loop(socket.clone(), events.clone()));
     loop {
         let Some(action) = actions.recv().await else {
             break;
@@ -325,28 +311,14 @@ async fn engine(
                     }
                 }));
             }
-            Action::Cancel => {
-                // Set suppression before issuing cancel so a cleared-transfer
-                // snapshot that arrives ahead of the ctl reply does not flash
-                // "Send finished". Skip when idle so a future send is unaffected.
-                let was_active = active_send.load(Ordering::SeqCst);
-                if was_active {
-                    suppress_finished.store(true, Ordering::SeqCst);
+            Action::Cancel => match daemon::ctl(socket.clone(), daemon::request("cancel")).await {
+                Ok(reply) => {
+                    let _ = events.send(Event::Status(reply.message));
                 }
-                match daemon::ctl(socket.clone(), daemon::request("cancel")).await {
-                    Ok(reply) => {
-                        if !reply.ok {
-                            suppress_finished.store(false, Ordering::SeqCst);
-                        }
-                        let _ = events.send(Event::Status(reply.message));
-                    }
-                    Err(e) => {
-                        suppress_finished.store(false, Ordering::SeqCst);
-                        let _ =
-                            events.send(Event::Status(format!("Could not cancel transfer: {e:#}")));
-                    }
+                Err(e) => {
+                    let _ = events.send(Event::Status(format!("Could not cancel transfer: {e:#}")));
                 }
-            }
+            },
             Action::Send(peer, p, files, links) => {
                 let host = match peer.address {
                     std::net::SocketAddr::V6(v6) if v6.scope_id() != 0 => {
@@ -367,11 +339,21 @@ async fn engine(
                     },
                 )
                 .await;
-                let _ = events.send(Event::Status(match result {
-                    Ok(reply) if reply.ok => format!("Sending to {}…", peer.name),
-                    Ok(reply) => format!("Transfer failed: {}", reply.message),
-                    Err(e) => format!("Could not reach the ac-dc daemon: {e:#}"),
-                }));
+                // Accepted sends report progress and terminal outcomes via the
+                // subscribe stream so a late `send started` reply cannot
+                // overwrite an already-delivered failure snapshot.
+                match result {
+                    Ok(reply) if reply.ok => {}
+                    Ok(reply) => {
+                        let _ = events
+                            .send(Event::Status(format!("Transfer failed: {}", reply.message)));
+                    }
+                    Err(e) => {
+                        let _ = events.send(Event::Status(format!(
+                            "Could not reach the ac-dc daemon: {e:#}"
+                        )));
+                    }
+                }
             }
         }
     }
@@ -1035,15 +1017,13 @@ mod tests {
             }),
             ..Default::default()
         };
-        let active_send = AtomicBool::new(false);
-        let suppress = AtomicBool::new(false);
+        let mut last_send_succeeded = None;
         apply_snapshot(
             &snap,
             &mut last_pending,
             &mut last_active_send,
-            &active_send,
+            &mut last_send_succeeded,
             &tx,
-            &suppress,
         );
         let events: Vec<Event> = rx.try_iter().collect();
         assert!(matches!(&events[0], Event::Radio(s) if s == "Radio: 2:05 remaining · visible"));
@@ -1056,9 +1036,8 @@ mod tests {
             &cleared,
             &mut last_pending,
             &mut last_active_send,
-            &active_send,
+            &mut last_send_succeeded,
             &tx,
-            &suppress,
         );
         let events2: Vec<Event> = rx.try_iter().collect();
         assert!(matches!(&events2[0], Event::Radio(s) if s == "Radio window closed"));
@@ -1066,10 +1045,11 @@ mod tests {
     }
 
     #[test]
-    fn apply_snapshot_announces_completion_when_the_active_transfer_clears() {
+    fn apply_snapshot_announces_completion_only_when_daemon_confirms_send_succeeded() {
         let (tx, rx) = mpsc::channel();
         let mut last_pending = None;
         let mut last_active_send = false;
+        let mut last_send_succeeded = None;
         let sending = DaemonSnapshot {
             phase: "sending".into(),
             active_transfer: Some(ActiveTransfer {
@@ -1080,47 +1060,43 @@ mod tests {
             }),
             ..Default::default()
         };
-        let active_send = AtomicBool::new(false);
-        let suppress = AtomicBool::new(false);
         apply_snapshot(
             &sending,
             &mut last_pending,
             &mut last_active_send,
-            &active_send,
+            &mut last_send_succeeded,
             &tx,
-            &suppress,
         );
         let _: Vec<Event> = rx.try_iter().collect();
         assert!(last_active_send, "active send was not tracked");
-        assert!(active_send.load(Ordering::SeqCst));
 
-        let done = DaemonSnapshot::default();
+        let done = DaemonSnapshot {
+            last_send_succeeded: 1,
+            ..Default::default()
+        };
         apply_snapshot(
             &done,
             &mut last_pending,
             &mut last_active_send,
-            &active_send,
+            &mut last_send_succeeded,
             &tx,
-            &suppress,
         );
         let events: Vec<Event> = rx.try_iter().collect();
         assert!(
             events
                 .iter()
                 .any(|e| matches!(e, Event::Status(s) if s == "Send finished")),
-            "no completion status emitted once the active transfer cleared"
+            "no completion status emitted once the daemon confirmed completion"
         );
         assert!(!last_active_send);
-        assert!(!active_send.load(Ordering::SeqCst));
     }
 
     #[test]
-    fn apply_snapshot_suppresses_finished_right_after_a_cancel() {
+    fn apply_snapshot_does_not_announce_finished_when_send_is_cancelled() {
         let (tx, rx) = mpsc::channel();
         let mut last_pending = None;
         let mut last_active_send = false;
-        let active_send = AtomicBool::new(false);
-        let suppress = AtomicBool::new(false);
+        let mut last_send_succeeded = None;
         let sending = DaemonSnapshot {
             phase: "sending".into(),
             active_transfer: Some(ActiveTransfer {
@@ -1135,33 +1111,32 @@ mod tests {
             &sending,
             &mut last_pending,
             &mut last_active_send,
-            &active_send,
+            &mut last_send_succeeded,
             &tx,
-            &suppress,
         );
         let _: Vec<Event> = rx.try_iter().collect();
 
-        // The UI's own Cancel handler sets this before the next snapshot lands.
-        suppress.store(true, Ordering::SeqCst);
-        let done = DaemonSnapshot::default();
+        // A cancelled send clears active_transfer without incrementing last_send_succeeded.
+        let cancelled = DaemonSnapshot::default();
         apply_snapshot(
-            &done,
+            &cancelled,
             &mut last_pending,
             &mut last_active_send,
-            &active_send,
+            &mut last_send_succeeded,
             &tx,
-            &suppress,
         );
         let events: Vec<Event> = rx.try_iter().collect();
         assert!(
             !events
                 .iter()
                 .any(|e| matches!(e, Event::Status(s) if s == "Send finished")),
-            "a cancelled send must not also be announced as finished"
+            "a cancelled send must not be announced as finished"
         );
         assert!(
-            !suppress.load(Ordering::SeqCst),
-            "the flag must be consumed, not left set for the next real finish"
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Status(s) if s == "Send cancelled")),
+            "a cancelled send must clear the active sending status"
         );
     }
 
@@ -1218,25 +1193,33 @@ mod tests {
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
 
         let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (read, mut write) = stream.into_split();
-            let mut reader = BufReader::new(read);
-            let mut line = String::new();
-            reader.read_line(&mut line).await.unwrap();
-            let req: daemon::Request = serde_json::from_str(line.trim()).unwrap();
-            let reply = daemon::Reply {
-                ok: true,
-                state: "idle".into(),
-                message: "transfer approved".into(),
-                data: None,
-                snapshot: None,
-            };
-            write
-                .write_all(serde_json::to_string(&reply).unwrap().as_bytes())
-                .await
-                .unwrap();
-            write.write_all(b"\n").await.unwrap();
-            req
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut reader = BufReader::new(read);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let req: daemon::Request = serde_json::from_str(line.trim()).unwrap();
+                if req.op == "subscribe" {
+                    let snap = serde_json::to_string(&DaemonSnapshot::default()).unwrap();
+                    let _ = write.write_all(snap.as_bytes()).await;
+                    let _ = write.write_all(b"\n").await;
+                    continue;
+                }
+                let reply = daemon::Reply {
+                    ok: true,
+                    state: "idle".into(),
+                    message: "transfer approved".into(),
+                    data: None,
+                    snapshot: None,
+                };
+                write
+                    .write_all(serde_json::to_string(&reply).unwrap().as_bytes())
+                    .await
+                    .unwrap();
+                write.write_all(b"\n").await.unwrap();
+                return req;
+            }
         });
 
         let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();

@@ -93,6 +93,10 @@ pub struct DaemonSnapshot {
     pub clipboard: Option<ClipboardStatus>,
     #[serde(default)]
     pub contacts_only: bool,
+    /// Monotonic counter incremented only when an outgoing send finishes
+    /// cleanly (never on cancel, error, or daemon restart).
+    #[serde(default)]
+    pub last_send_succeeded: u64,
 }
 
 impl Default for DaemonSnapshot {
@@ -107,6 +111,7 @@ impl Default for DaemonSnapshot {
             last_error: None,
             clipboard: None,
             contacts_only: false,
+            last_send_succeeded: 0,
         }
     }
 }

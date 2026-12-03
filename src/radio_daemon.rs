@@ -307,11 +307,25 @@ async fn serve_client(
     let mut reader = BufReader::new(read);
 
     loop {
-        // Lease owners legitimately stay idle between `start` and `renew`/`stop`;
-        // non-owners (and partial frames once bytes start arriving) get a short
-        // deadline so slowloris clients cannot pin broker connection slots.
-        if owned.is_some() && reader.fill_buf().await?.is_empty() {
-            return Ok(());
+        // Lease owners legitimately stay idle between `start` and `renew`/`stop`,
+        // but we wake periodically to verify the lease is still live and owned
+        // so exited or replaced leases release their client slot promptly.
+        if let Some(id) = *owned {
+            loop {
+                match tokio::time::timeout(IDLE_READ_TIMEOUT, reader.fill_buf()).await {
+                    Ok(Ok([])) => return Ok(()),
+                    Ok(Ok(_)) => break,
+                    Ok(Err(e)) => return Err(e.into()),
+                    Err(_) => {
+                        let mut guard = lease.lock().await;
+                        drop_exited_lease(&mut guard).await;
+                        if !guard.as_ref().is_some_and(|l| l.id == id) {
+                            *owned = None;
+                            return Ok(());
+                        }
+                    }
+                }
+            }
         }
         let Some(line) = tokio::time::timeout(
             IDLE_READ_TIMEOUT,
