@@ -59,12 +59,20 @@ async fn firmware_peers_within(
     path: &std::path::Path,
     iface: &str,
     deadline: tokio::time::Instant,
+    own_ip: Option<std::net::IpAddr>,
+    own_id: Option<&str>,
+    skip: &std::collections::BTreeSet<SocketAddr>,
 ) -> Result<Vec<(SocketAddr, String)>> {
     loop {
         if let Ok(bytes) = tokio::fs::read(path).await {
-            let found = firmware_peers(&bytes, unix_now()?, iface)?;
+            let mut found: BTreeMap<SocketAddr, String> =
+                firmware_peers(&bytes, unix_now()?, iface)?
+                    .into_iter()
+                    .collect();
+            drop_own(&mut found, own_ip, own_id);
+            found.retain(|addr, _| !skip.contains(addr));
             if !found.is_empty() {
-                return Ok(found);
+                return Ok(found.into_iter().collect());
             }
         }
         if tokio::time::Instant::now() >= deadline {
@@ -126,88 +134,106 @@ pub async fn browse(iface: &str, identity: &Path, seconds: u64) -> Result<Vec<Pe
             }
         }
     }
-    // Firmware service records provide endpoints even when peer mDNS is silent.
-    // Read once immediately; only poll for a full second window if mDNS + the
-    // immediate read left no non-self candidates.
+    // Fast path: probe mDNS + any already-fresh firmware records first.
     let own_ip = own_link_local().await;
     let own_id = super::service_id(identity).ok();
     if let Ok(bytes) = tokio::fs::read(FIRMWARE_PEERS).await {
         candidates.extend(firmware_peers(&bytes, unix_now()?, iface)?);
     }
-    if needs_event_fallback(&mut candidates, own_ip, own_id.as_deref()) {
+    drop_own(&mut candidates, own_ip, own_id.as_deref());
+    let probed: std::collections::BTreeSet<SocketAddr> = candidates.keys().copied().collect();
+    let mut peers = probe_candidates(candidates, identity).await;
+
+    // If no initial candidate answered `/Discover`, poll firmware records and
+    // run the AWDL management-frame event fallback so a stale mDNS entry
+    // cannot starve discovery of a reachable peer.
+    if peers.is_empty() {
+        let mut fallback = BTreeMap::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
-        candidates.extend(
-            firmware_peers_within(std::path::Path::new(FIRMWARE_PEERS), iface, deadline).await?,
+        fallback.extend(
+            firmware_peers_within(
+                std::path::Path::new(FIRMWARE_PEERS),
+                iface,
+                deadline,
+                own_ip,
+                own_id.as_deref(),
+                &probed,
+            )
+            .await?,
         );
-    }
-    // The AWDL driver can decode mDNS service records from management frames
-    // even when a userspace mDNS socket does not receive the multicast packet.
-    // Use those decoded SRV records as a fallback for Linux AWDL adapters.
-    // Our own announcement must not count as a peer, or it suppresses the fallback.
-    if needs_event_fallback(&mut candidates, own_ip, own_id.as_deref()) {
-        let lines = if unsafe { libc::geteuid() } == 0 {
-            let output = tokio::process::Command::new("/usr/bin/awdlctl")
-                .args(["events", "--seconds", &seconds.to_string()])
-                .output()
-                .await
-                .context("capture AWDL discovery events")?;
-            if output.status.success() {
-                String::from_utf8_lossy(&output.stdout)
-                    .lines()
-                    .map(String::from)
-                    .collect()
-            } else {
-                tracing::debug!(status = ?output.status, "AWDL event fallback unavailable");
-                Vec::new()
-            }
-        } else {
-            events_via_broker(Path::new(crate::radio_daemon::DEFAULT_SOCKET), seconds).await?
-        };
-        for line in lines {
-            let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
-                continue;
-            };
-            let Some(host) = event["host"].as_str() else {
-                continue;
-            };
-            let Ok(ip) = host
-                .split('%')
-                .next()
-                .unwrap_or(host)
-                .parse::<std::net::Ipv6Addr>()
-            else {
-                continue;
-            };
-            if !ip.is_unicast_link_local() {
-                continue;
-            }
-            for service in event["frame"]["services"].as_array().into_iter().flatten() {
-                if service["name"]
-                    .as_str()
-                    .is_none_or(|name| !name.ends_with("._airdrop._tcp.local"))
-                {
-                    continue;
+        if needs_event_fallback(&mut fallback, own_ip, own_id.as_deref()) {
+            let lines = if unsafe { libc::geteuid() } == 0 {
+                let output = tokio::process::Command::new("/usr/bin/awdlctl")
+                    .args(["events", "--seconds", &seconds.to_string()])
+                    .output()
+                    .await
+                    .context("capture AWDL discovery events")?;
+                if output.status.success() {
+                    String::from_utf8_lossy(&output.stdout)
+                        .lines()
+                        .map(String::from)
+                        .collect()
+                } else {
+                    tracing::debug!(status = ?output.status, "AWDL event fallback unavailable");
+                    Vec::new()
                 }
-                let Some(port) = service["port"].as_u64().filter(|p| *p > 0 && *p <= 65535) else {
+            } else {
+                events_via_broker(Path::new(crate::radio_daemon::DEFAULT_SOCKET), seconds).await?
+            };
+            for line in lines {
+                let Ok(event) = serde_json::from_str::<serde_json::Value>(&line) else {
                     continue;
                 };
-                let mut address = crate::discover::scope_address(ip.into(), iface)?;
-                address.set_port(port as u16);
-                candidates.insert(
-                    address,
-                    service["name"]
+                let Some(host) = event["host"].as_str() else {
+                    continue;
+                };
+                let Ok(ip) = host
+                    .split('%')
+                    .next()
+                    .unwrap_or(host)
+                    .parse::<std::net::Ipv6Addr>()
+                else {
+                    continue;
+                };
+                if !ip.is_unicast_link_local() {
+                    continue;
+                }
+                for service in event["frame"]["services"].as_array().into_iter().flatten() {
+                    if service["name"]
                         .as_str()
-                        .unwrap_or("Airdrop-compatible")
-                        .into(),
-                );
+                        .is_none_or(|name| !name.ends_with("._airdrop._tcp.local"))
+                    {
+                        continue;
+                    }
+                    let Some(port) = service["port"].as_u64().filter(|p| *p > 0 && *p <= 65535)
+                    else {
+                        continue;
+                    };
+                    let mut address = crate::discover::scope_address(ip.into(), iface)?;
+                    address.set_port(port as u16);
+                    fallback.insert(
+                        address,
+                        service["name"]
+                            .as_str()
+                            .unwrap_or("Airdrop-compatible")
+                            .into(),
+                    );
+                }
             }
+            drop_own(&mut fallback, own_ip, own_id.as_deref());
+            fallback.retain(|addr, _| !probed.contains(addr));
+            tracing::debug!(
+                count = fallback.len(),
+                "AWDL event fallback yielded candidates"
+            );
         }
-        drop_own(&mut candidates, own_ip, own_id.as_deref());
-        tracing::debug!(
-            count = candidates.len(),
-            "AWDL event fallback yielded candidates"
-        );
+        peers.extend(probe_candidates(fallback, identity).await);
     }
+    peers.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(peers)
+}
+
+async fn probe_candidates(candidates: BTreeMap<SocketAddr, String>, identity: &Path) -> Vec<Peer> {
     let mut work = tokio::task::JoinSet::new();
     for (address, instance) in candidates.into_iter().take(32) {
         let id = identity.to_owned();
@@ -234,8 +260,7 @@ pub async fn browse(iface: &str, identity: &Path, seconds: u64) -> Result<Vec<Pe
             Err(error) => tracing::warn!(%error,"Airdrop-compatible discovery task failed"),
         }
     }
-    peers.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(peers)
+    peers
 }
 
 async fn own_link_local() -> Option<std::net::IpAddr> {
@@ -374,7 +399,10 @@ mod tests {
         };
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let found = firmware_peers_within(&path, IFACE, deadline).await.unwrap();
+        let skip = std::collections::BTreeSet::new();
+        let found = firmware_peers_within(&path, IFACE, deadline, None, None, &skip)
+            .await
+            .unwrap();
         writer.await.unwrap();
 
         assert_eq!(found.len(), 1, "the refreshed file was never picked up");
@@ -387,10 +415,13 @@ mod tests {
         let path = dir.path().join("airdrop-peers.json");
         std::fs::write(&path, file(unix_now().unwrap() - FIRMWARE_MAX_AGE - 60)).unwrap();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(600);
-        assert!(firmware_peers_within(&path, IFACE, deadline)
-            .await
-            .unwrap()
-            .is_empty());
+        let skip = std::collections::BTreeSet::new();
+        assert!(
+            firmware_peers_within(&path, IFACE, deadline, None, None, &skip)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

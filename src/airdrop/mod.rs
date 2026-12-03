@@ -486,30 +486,35 @@ async fn connection(
                                 .filter(|c| !c.is_control())
                                 .take(128)
                                 .collect();
-                            let items = if links {
-                                dict.get("Items")
+                            let items: Vec<String> = if links {
+                                ensure!(!urls.is_empty(), "Ask has no items");
+                                urls.iter()
+                                    .take(512)
+                                    .map(|u| {
+                                        u.chars()
+                                            .filter(|c| !c.is_control())
+                                            .take(256)
+                                            .collect()
+                                    })
+                                    .collect()
                             } else {
                                 dict.get("Files")
-                            }
-                            .and_then(plist::Value::as_array)
-                            .context("Ask has no items")?
-                            .iter()
-                            .take(512)
-                            .map(|v| {
-                                if links {
-                                    v.as_string()
-                                } else {
-                                    v.as_dictionary()
-                                        .and_then(|d| d.get("FileName"))
-                                        .and_then(plist::Value::as_string)
-                                }
-                                .unwrap_or("File")
-                                .chars()
-                                .filter(|c| !c.is_control())
-                                .take(256)
-                                .collect()
-                            })
-                            .collect();
+                                    .and_then(plist::Value::as_array)
+                                    .context("Ask has no items")?
+                                    .iter()
+                                    .take(512)
+                                    .map(|v| {
+                                        v.as_dictionary()
+                                            .and_then(|d| d.get("FileName"))
+                                            .and_then(plist::Value::as_string)
+                                            .unwrap_or("File")
+                                            .chars()
+                                            .filter(|c| !c.is_control())
+                                            .take(256)
+                                            .collect()
+                                    })
+                                    .collect()
+                            };
                             let (decision, result) = tokio::sync::oneshot::channel();
                             let accepted = match approval.try_send(Incoming {
                                 sender,
