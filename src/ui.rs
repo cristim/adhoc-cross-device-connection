@@ -113,6 +113,7 @@ fn apply_snapshot(
     snap: &DaemonSnapshot,
     last_pending: &mut Option<(String, Vec<String>, usize, u64)>,
     last_active_send: &mut bool,
+    active_send_flag: &AtomicBool,
     events: &mpsc::Sender<Event>,
     suppress_finished: &AtomicBool,
 ) {
@@ -138,9 +139,14 @@ fn apply_snapshot(
         *last_pending = pending;
     }
     let active_now = snap.active_transfer.is_some();
+    active_send_flag.store(active_now, Ordering::SeqCst);
     if let Some(err) = snap.last_error.as_ref() {
+        suppress_finished.store(false, Ordering::SeqCst);
         let _ = events.send(Event::Status(format!("Error: {err}")));
     } else if let Some(t) = snap.active_transfer.as_ref() {
+        if !*last_active_send {
+            suppress_finished.store(false, Ordering::SeqCst);
+        }
         let msg = match t.total_bytes {
             Some(total) if total > 0 => format!(
                 "Sending to {}: {:.1} / {:.1} MiB ({}%)",
@@ -152,7 +158,7 @@ fn apply_snapshot(
             _ => format!("Preparing transfer for {}…", t.target),
         };
         let _ = events.send(Event::Status(msg));
-    } else if *last_active_send && !suppress_finished.swap(false, Ordering::Relaxed) {
+    } else if *last_active_send && !suppress_finished.swap(false, Ordering::SeqCst) {
         // The send just ended without an error; otherwise the last "Sending…"
         // status would stay on screen forever. A user-initiated cancel
         // already announced its own status and sets the flag we just read.
@@ -164,6 +170,7 @@ fn apply_snapshot(
 async fn subscribe_loop(
     socket: PathBuf,
     events: mpsc::Sender<Event>,
+    active_send: Arc<AtomicBool>,
     suppress_finished: Arc<AtomicBool>,
 ) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -183,6 +190,7 @@ async fn subscribe_loop(
                             &snap,
                             &mut last_pending,
                             &mut last_active_send,
+                            &active_send,
                             &events,
                             &suppress_finished,
                         );
@@ -196,28 +204,12 @@ async fn subscribe_loop(
     }
 }
 
-/// Recipient discovery is brokered by the root daemon. The full GUI must
-/// not invoke pkexec merely to browse nearby devices.
-async fn daemon_peers() -> Result<Vec<Peer>> {
-    let output = tokio::process::Command::new("/usr/bin/ac-dc")
-        .args(["ctl", "peers"])
-        .kill_on_drop(true)
-        .output()
-        .await?;
-    anyhow::ensure!(
-        output.status.success(),
-        "ac-dc peers failed: {}",
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    let reply: serde_json::Value = serde_json::from_slice(&output.stdout)?;
-    anyhow::ensure!(
-        reply["ok"] == true,
-        "{}",
-        reply["message"]
-            .as_str()
-            .unwrap_or("recipient discovery failed")
-    );
-    Ok(serde_json::from_value(reply["data"].clone())?)
+/// Recipient discovery is brokered by the daemon over its control socket.
+async fn daemon_peers(socket: PathBuf) -> Result<Vec<Peer>> {
+    let reply = daemon::ctl(socket, daemon::request("peers")).await?;
+    anyhow::ensure!(reply.ok, "{}", reply.message);
+    let data = reply.data.unwrap_or(serde_json::Value::Array(Vec::new()));
+    Ok(serde_json::from_value(data)?)
 }
 async fn engine(
     mut actions: tokio::sync::mpsc::UnboundedReceiver<Action>,
@@ -225,10 +217,12 @@ async fn engine(
     socket: PathBuf,
 ) {
     let mut browsing: Option<tokio::task::JoinHandle<()>> = None;
+    let active_send = Arc::new(AtomicBool::new(false));
     let suppress_finished = Arc::new(AtomicBool::new(false));
     let sub_task = tokio::spawn(subscribe_loop(
         socket.clone(),
         events.clone(),
+        active_send.clone(),
         suppress_finished.clone(),
     ));
     loop {
@@ -317,8 +311,9 @@ async fn engine(
                     continue;
                 }
                 let ev = events.clone();
+                let sock = socket.clone();
                 browsing = Some(tokio::spawn(async move {
-                    match daemon_peers().await {
+                    match daemon_peers(sock).await {
                         Ok(peers) => {
                             let _ = ev
                                 .send(Event::Status(format!("Found {} recipient(s)", peers.len())));
@@ -330,17 +325,28 @@ async fn engine(
                     }
                 }));
             }
-            Action::Cancel => match daemon::ctl(socket.clone(), daemon::request("cancel")).await {
-                Ok(reply) => {
-                    // Suppress the heuristic "Send finished" the next snapshot
-                    // would otherwise announce once active_transfer clears.
-                    suppress_finished.store(true, Ordering::Relaxed);
-                    let _ = events.send(Event::Status(reply.message));
+            Action::Cancel => {
+                // Set suppression before issuing cancel so a cleared-transfer
+                // snapshot that arrives ahead of the ctl reply does not flash
+                // "Send finished". Skip when idle so a future send is unaffected.
+                let was_active = active_send.load(Ordering::SeqCst);
+                if was_active {
+                    suppress_finished.store(true, Ordering::SeqCst);
                 }
-                Err(e) => {
-                    let _ = events.send(Event::Status(format!("Could not cancel transfer: {e:#}")));
+                match daemon::ctl(socket.clone(), daemon::request("cancel")).await {
+                    Ok(reply) => {
+                        if !reply.ok {
+                            suppress_finished.store(false, Ordering::SeqCst);
+                        }
+                        let _ = events.send(Event::Status(reply.message));
+                    }
+                    Err(e) => {
+                        suppress_finished.store(false, Ordering::SeqCst);
+                        let _ =
+                            events.send(Event::Status(format!("Could not cancel transfer: {e:#}")));
+                    }
                 }
-            },
+            }
             Action::Send(peer, p, files, links) => {
                 let host = match peer.address {
                     std::net::SocketAddr::V6(v6) if v6.scope_id() != 0 => {
@@ -460,6 +466,7 @@ impl AcDcApp {
                                         this.peer_drop_open = false;
                                     }
                                     Event::Incoming(sender, items, total_items, pending_id) => {
+                                        this.incoming.clear();
                                         this.incoming_counter += 1;
                                         let more = total_items.saturating_sub(items.len());
                                         let suffix = if more > 0 {
@@ -674,12 +681,10 @@ impl Render for AcDcApp {
             let actions = self.actions_tx.clone();
             Rc::new(move |id: usize, cx: &mut App| {
                 if let Some(view) = weak.upgrade() {
-                    view.update(cx, |this, cx| {
+                    view.update(cx, |this, _cx| {
                         if let Some(card) = this.incoming.iter().find(|c| c.id == id) {
                             let _ = actions.send(Action::Approve(id, card.pending_id));
                         }
-                        this.incoming.retain(|card| card.id != id);
-                        cx.notify();
                     });
                 }
             })
@@ -689,12 +694,10 @@ impl Render for AcDcApp {
             let actions = self.actions_tx.clone();
             Rc::new(move |id: usize, cx: &mut App| {
                 if let Some(view) = weak.upgrade() {
-                    view.update(cx, |this, cx| {
+                    view.update(cx, |this, _cx| {
                         if let Some(card) = this.incoming.iter().find(|c| c.id == id) {
                             let _ = actions.send(Action::Decline(id, card.pending_id));
                         }
-                        this.incoming.retain(|card| card.id != id);
-                        cx.notify();
                     });
                 }
             })
@@ -1032,11 +1035,13 @@ mod tests {
             }),
             ..Default::default()
         };
+        let active_send = AtomicBool::new(false);
         let suppress = AtomicBool::new(false);
         apply_snapshot(
             &snap,
             &mut last_pending,
             &mut last_active_send,
+            &active_send,
             &tx,
             &suppress,
         );
@@ -1051,6 +1056,7 @@ mod tests {
             &cleared,
             &mut last_pending,
             &mut last_active_send,
+            &active_send,
             &tx,
             &suppress,
         );
@@ -1074,22 +1080,26 @@ mod tests {
             }),
             ..Default::default()
         };
+        let active_send = AtomicBool::new(false);
         let suppress = AtomicBool::new(false);
         apply_snapshot(
             &sending,
             &mut last_pending,
             &mut last_active_send,
+            &active_send,
             &tx,
             &suppress,
         );
         let _: Vec<Event> = rx.try_iter().collect();
         assert!(last_active_send, "active send was not tracked");
+        assert!(active_send.load(Ordering::SeqCst));
 
         let done = DaemonSnapshot::default();
         apply_snapshot(
             &done,
             &mut last_pending,
             &mut last_active_send,
+            &active_send,
             &tx,
             &suppress,
         );
@@ -1101,6 +1111,7 @@ mod tests {
             "no completion status emitted once the active transfer cleared"
         );
         assert!(!last_active_send);
+        assert!(!active_send.load(Ordering::SeqCst));
     }
 
     #[test]
@@ -1108,6 +1119,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut last_pending = None;
         let mut last_active_send = false;
+        let active_send = AtomicBool::new(false);
         let suppress = AtomicBool::new(false);
         let sending = DaemonSnapshot {
             phase: "sending".into(),
@@ -1123,18 +1135,20 @@ mod tests {
             &sending,
             &mut last_pending,
             &mut last_active_send,
+            &active_send,
             &tx,
             &suppress,
         );
         let _: Vec<Event> = rx.try_iter().collect();
 
         // The UI's own Cancel handler sets this before the next snapshot lands.
-        suppress.store(true, Ordering::Relaxed);
+        suppress.store(true, Ordering::SeqCst);
         let done = DaemonSnapshot::default();
         apply_snapshot(
             &done,
             &mut last_pending,
             &mut last_active_send,
+            &active_send,
             &tx,
             &suppress,
         );
@@ -1146,7 +1160,7 @@ mod tests {
             "a cancelled send must not also be announced as finished"
         );
         assert!(
-            !suppress.load(Ordering::Relaxed),
+            !suppress.load(Ordering::SeqCst),
             "the flag must be consumed, not left set for the next real finish"
         );
     }
@@ -1247,5 +1261,47 @@ mod tests {
 
         assert_eq!(req.op, "approve");
         assert_eq!(req.id, Some(99));
+    }
+
+    #[tokio::test]
+    async fn daemon_peers_queries_the_control_socket_directly() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let peer = Peer {
+            name: "MacBook".into(),
+            instance: "mac._airdrop._tcp.local.".into(),
+            address: "[fe80::1]:8770".parse().unwrap(),
+        };
+        let expected = peer.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut reader = BufReader::new(read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let req: daemon::Request = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(req.op, "peers");
+            let reply = daemon::Reply {
+                ok: true,
+                state: "idle".into(),
+                message: "1 recipient(s)".into(),
+                data: Some(serde_json::to_value(vec![peer]).unwrap()),
+                snapshot: None,
+            };
+            write
+                .write_all(serde_json::to_string(&reply).unwrap().as_bytes())
+                .await
+                .unwrap();
+            write.write_all(b"\n").await.unwrap();
+        });
+
+        let peers = daemon_peers(socket).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].name, expected.name);
+        assert_eq!(peers[0].address, expected.address);
     }
 }

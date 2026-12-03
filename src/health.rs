@@ -65,8 +65,34 @@ pub async fn report(keys: Option<&std::path::Path>, identity: Option<&std::path:
     json!({"ready":missing.is_empty(),"missing":missing,"radio":radio.ok(),"protocol_validated":false})
 }
 
-const DEBUG_DROPIN_DIR: &str = "/etc/systemd/system/ac-dc-daemon.service.d";
 const DEBUG_DROPIN_FILE: &str = "/etc/systemd/system/ac-dc-daemon.service.d/debug.conf";
+const DEBUG_DROPIN_CONTENT: &str = "[Service]\nEnvironment=RUST_LOG=ac_dc=debug\n";
+
+fn user_debug_dropin_file() -> Option<std::path::PathBuf> {
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".config"))
+        })?;
+    Some(config_home.join("systemd/user/ac-dc-user.service.d/debug.conf"))
+}
+
+fn write_debug_dropin(path: &std::path::Path, enable: bool) -> Result<()> {
+    if enable {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create {}", parent.display()))?;
+        }
+        std::fs::write(path, DEBUG_DROPIN_CONTENT)
+            .with_context(|| format!("write {}", path.display()))?;
+    } else if path.exists() {
+        std::fs::remove_file(path).with_context(|| format!("remove {}", path.display()))?;
+    }
+    Ok(())
+}
 
 #[derive(Debug, serde::Serialize)]
 pub struct DebugReport {
@@ -108,21 +134,19 @@ pub fn set_daemon_debug(enable: bool) -> Result<()> {
             .status()
             .context("invoke pkexec for ac-dc debug")?;
         ensure!(status.success(), "pkexec exited with {status}");
+        if let Some(user_dropin) = user_debug_dropin_file() {
+            write_debug_dropin(&user_dropin, enable)?;
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "daemon-reload"])
+                .status();
+            let _ = std::process::Command::new("systemctl")
+                .args(["--user", "restart", "ac-dc-user.service"])
+                .status();
+        }
         return Ok(());
     }
 
-    if enable {
-        std::fs::create_dir_all(DEBUG_DROPIN_DIR)
-            .with_context(|| format!("create {DEBUG_DROPIN_DIR}"))?;
-        std::fs::write(
-            DEBUG_DROPIN_FILE,
-            "[Service]\nEnvironment=RUST_LOG=ac_dc=debug\n",
-        )
-        .with_context(|| format!("write {DEBUG_DROPIN_FILE}"))?;
-    } else if std::path::Path::new(DEBUG_DROPIN_FILE).exists() {
-        std::fs::remove_file(DEBUG_DROPIN_FILE)
-            .with_context(|| format!("remove {DEBUG_DROPIN_FILE}"))?;
-    }
+    write_debug_dropin(std::path::Path::new(DEBUG_DROPIN_FILE), enable)?;
 
     let reload = std::process::Command::new("systemctl")
         .arg("daemon-reload")
@@ -359,5 +383,22 @@ mod tests {
         assert!(text.contains("== Recent user-service journal =="));
         assert!(text.contains("clipboard watcher stopped"));
         assert!(!text.contains("== Recent daemon journal =="));
+    }
+
+    #[test]
+    fn write_debug_dropin_creates_and_removes_dropin() {
+        let dir = tempfile::tempdir().unwrap();
+        let dropin = dir
+            .path()
+            .join("systemd/user/ac-dc-user.service.d/debug.conf");
+        write_debug_dropin(&dropin, true).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&dropin).unwrap(),
+            DEBUG_DROPIN_CONTENT
+        );
+        write_debug_dropin(&dropin, false).unwrap();
+        assert!(!dropin.exists());
+        // Disabling again when already absent is a no-op.
+        write_debug_dropin(&dropin, false).unwrap();
     }
 }
