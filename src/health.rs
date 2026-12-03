@@ -136,12 +136,22 @@ pub fn set_daemon_debug(enable: bool) -> Result<()> {
         ensure!(status.success(), "pkexec exited with {status}");
         if let Some(user_dropin) = user_debug_dropin_file() {
             write_debug_dropin(&user_dropin, enable)?;
-            let _ = std::process::Command::new("systemctl")
+            let reload = std::process::Command::new("systemctl")
                 .args(["--user", "daemon-reload"])
-                .status();
-            let _ = std::process::Command::new("systemctl")
+                .status()
+                .context("system debug toggled, but systemctl --user daemon-reload failed")?;
+            ensure!(
+                reload.success(),
+                "system debug toggled, but systemctl --user daemon-reload exited with {reload}"
+            );
+            let restart = std::process::Command::new("systemctl")
                 .args(["--user", "restart", "ac-dc-user.service"])
-                .status();
+                .status()
+                .context("system debug toggled, but restarting ac-dc-user.service failed")?;
+            ensure!(
+                restart.success(),
+                "system debug toggled, but restarting ac-dc-user.service exited with {restart}"
+            );
         }
         return Ok(());
     }
@@ -200,7 +210,26 @@ pub async fn debug_report(socket: &std::path::Path) -> DebugReport {
 
     let (ctl_status, ctl_error) =
         match crate::daemon::ctl(socket.to_path_buf(), crate::daemon::request("status")).await {
-            Ok(reply) => (serde_json::to_value(reply).ok(), None),
+            Ok(reply) => {
+                // Redact pending sender names and item filenames from diagnostic
+                // dumps, exposing only operational status fields.
+                let pending_active = reply.data.is_some()
+                    || reply.snapshot.as_ref().is_some_and(|s| s.pending.is_some());
+                let clipboard_state = reply
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.clipboard.as_ref())
+                    .map(|c| json!({"available": c.available, "state": c.state}));
+                (
+                    Some(json!({
+                        "ok": reply.ok,
+                        "state": reply.state,
+                        "pending_approval": pending_active,
+                        "clipboard": clipboard_state,
+                    })),
+                    None,
+                )
+            }
             Err(e) => (None, Some(format!("{e:#}"))),
         };
 

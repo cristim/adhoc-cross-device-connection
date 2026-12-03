@@ -575,10 +575,7 @@ async fn command(cmd: Cmd) -> Result<()> {
                         let rp_out = keystore::default_rpidentity_path();
                         println!("Auto-pairing over Companion-Link using IDS device {ids_id}...");
                         let paired = async {
-                            let (host, port) =
-                                discover::companion_link_target("127.0.0.1", 0).await?;
-                            let addr = discover::socket_target(&host, port).await?;
-                            let stream = tokio::net::TcpStream::connect(addr).await?;
+                            let stream = discover::connect_tcp_target("127.0.0.1", 0).await?;
                             stream.set_nodelay(true).ok();
                             pair_setup::run_pair_setup(stream, Some(&ids_id), || async {
                                 Ok("public".to_string())
@@ -586,17 +583,33 @@ async fn command(cmd: Cmd) -> Result<()> {
                             .await
                         }
                         .await;
-                        let paired = keys_saved_context(paired, &out)?;
+                        let paired = keys_saved_context(paired, &out, Some(&ids_id))?;
                         pair_setup::write_identity_json(&rp_out, &paired)?;
                         println!(
                             "Paired with '{}' and saved {}",
                             paired.label,
                             rp_out.display()
                         );
-                        println!(
-                            "{}",
-                            request_clipboard_start(daemon::default_socket()).await
-                        );
+                        let daemon_keys = keystore::default_keys_path();
+                        let same_keys = match (
+                            std::fs::canonicalize(&out),
+                            std::fs::canonicalize(&daemon_keys),
+                        ) {
+                            (Ok(a), Ok(b)) => a == b,
+                            _ => out == daemon_keys,
+                        };
+                        if same_keys {
+                            println!(
+                                "{}",
+                                request_clipboard_start(daemon::default_socket()).await
+                            );
+                        } else {
+                            println!(
+                                "Keys saved to {} (daemon reads {}); move or symlink them there, then run `ac-dc ctl clipboard_start`.",
+                                out.display(),
+                                daemon_keys.display()
+                            );
+                        }
                     } else {
                         println!(
                             "Next step: run `ac-dc pair --pairing-id <Mac-or-iPhone-IDS-UUID>`"
@@ -656,7 +669,7 @@ async fn command(cmd: Cmd) -> Result<()> {
                 return Ok(());
             }
 
-            let (host, port) = match discover::companion_link_target(&host, port).await {
+            let (host, port, fullname) = match discover::companion_link_target(&host, port).await {
                 Ok(target) => target,
                 Err(e) => {
                     if let Some(path) = events {
@@ -664,21 +677,21 @@ async fn command(cmd: Cmd) -> Result<()> {
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)?
                             .as_millis() as u64;
-                        discover::from_events(
+                        let (h, p) = discover::from_events(
                             &path,
                             peer_mac.as_deref().unwrap_or(""),
                             "awdl0",
                             now,
-                        )?
+                        )?;
+                        (h, p, None)
                     } else {
                         return Err(e);
                     }
                 }
             };
 
-            let mut session = if transient {
-                tracing::info!(%host, port, "connecting companion-link with Transient Pair-Setup (fixedPIN=\"public\")");
-                companion_client::connect_transient(&host, port, "public").await?
+            let pull_ident = if transient {
+                None
             } else {
                 let rpidentity = keystore::resolve_path(
                     None,
@@ -686,13 +699,43 @@ async fn command(cmd: Cmd) -> Result<()> {
                     "rpidentity.json",
                 );
                 let keys = keystore::resolve_path(keys, keystore::default_keys_path(), "keys.json");
-                match load_pull_identity(identity, rpidentity, keys)? {
-                    Some(ident) => {
-                        tracing::info!(%host, port, "connecting companion-link with Pair-Verify");
-                        companion_client::connect(&host, port, ident).await?
-                    }
-                    None => companion_client::connect_transient(&host, port, "public").await?,
+                load_pull_identity(identity, rpidentity, keys)?
+            };
+            let first_attempt = match pull_ident.as_ref() {
+                Some(ident) => {
+                    tracing::info!(%host, port, "connecting companion-link with Pair-Verify");
+                    companion_client::connect(&host, port, ident.clone()).await
                 }
+                None => {
+                    tracing::info!(%host, port, "connecting companion-link with Transient Pair-Setup (fixedPIN=\"public\")");
+                    companion_client::connect_transient(&host, port, "public").await
+                }
+            };
+            let mut session = match first_attempt {
+                Ok(s) => s,
+                Err(lan_err)
+                    if !host.contains('%')
+                        && std::path::Path::new("/sys/class/net/awdl0").exists()
+                        && fullname.is_some() =>
+                {
+                    let (awdl_host, awdl_port, _) = discover::resolve_on(
+                        Some("awdl0"),
+                        fullname.as_deref(),
+                        std::time::Duration::from_secs(5),
+                    )
+                    .await
+                    .map_err(|_| lan_err)?;
+                    match pull_ident {
+                        Some(ident) => {
+                            companion_client::connect(&awdl_host, awdl_port, ident).await?
+                        }
+                        None => {
+                            companion_client::connect_transient(&awdl_host, awdl_port, "public")
+                                .await?
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
             };
             tracing::info!(peer = ?session.peer_label(), "Pair-Verify authenticated");
             let peer = session
@@ -726,9 +769,7 @@ async fn command(cmd: Cmd) -> Result<()> {
                      Mac sharingd may reject clipboard pulls with -6708 unless the UUID is in IDSService.devices"
                 );
             }
-            let (host, port) = discover::companion_link_target(&host, port).await?;
-            let addr = discover::socket_target(&host, port).await?;
-            let stream = tokio::net::TcpStream::connect(addr).await?;
+            let stream = discover::connect_tcp_target(&host, port).await?;
             stream.set_nodelay(true).ok();
             let paired =
                 pair_setup::run_pair_setup(stream, pairing_id.as_deref(), || async move {
@@ -819,9 +860,19 @@ fn load_pull_identity(
 }
 
 /// Say how to finish pairing when the keys were already written but pairing failed.
-fn keys_saved_context<T>(result: Result<T>, keys: &std::path::Path) -> Result<T> {
+fn keys_saved_context<T>(
+    result: Result<T>,
+    keys: &std::path::Path,
+    pairing_id: Option<&str>,
+) -> Result<T> {
     use anyhow::Context;
-    result.with_context(|| format!("keys saved to {}; retry with `ac-dc pair`", keys.display()))
+    result.with_context(|| match pairing_id {
+        Some(id) => format!(
+            "keys saved to {}; retry with `ac-dc pair --pairing-id {id}`",
+            keys.display()
+        ),
+        None => format!("keys saved to {}; retry with `ac-dc pair`", keys.display()),
+    })
 }
 
 /// Tell the running daemon that credentials now exist: it checks them only
@@ -974,9 +1025,17 @@ mod tests {
     #[test]
     fn failed_auto_pair_says_how_to_finish() {
         let failed: Result<()> = Err(anyhow::anyhow!("companion-link discovery timed out"));
-        let err = keys_saved_context(failed, std::path::Path::new("/k/keys.json")).unwrap_err();
+        let err = keys_saved_context(
+            failed,
+            std::path::Path::new("/k/keys.json"),
+            Some("11111111-2222-3333-4444-555555555555"),
+        )
+        .unwrap_err();
         let text = format!("{err:#}");
-        assert!(text.contains("/k/keys.json") && text.contains("ac-dc pair"));
+        assert!(
+            text.contains("/k/keys.json")
+                && text.contains("ac-dc pair --pairing-id 11111111-2222-3333-4444-555555555555")
+        );
         assert!(text.contains("discovery timed out"));
     }
 

@@ -63,12 +63,41 @@ fn host_string(a: SocketAddr) -> String {
         _ => a.ip().to_string(),
     }
 }
-pub async fn companion_link_target(host: &str, port: u16) -> Result<(String, u16)> {
+/// Resolve a Companion-Link endpoint. When `port == 0`, resolves via LAN mDNS
+/// first (returning the service fullname so callers can retry the same device
+/// over `awdl0` if the LAN TCP connect fails), then falls back to `awdl0`.
+pub async fn companion_link_target(host: &str, port: u16) -> Result<(String, u16, Option<String>)> {
     if port != 0 {
-        return Ok((host.into(), port));
+        return Ok((host.into(), port, None));
     }
-    let (host, port, _fullname) = resolve_preferred(None, Duration::from_secs(10)).await?;
-    Ok((host, port))
+    let (host, port, fullname) = resolve_preferred(None, Duration::from_secs(10)).await?;
+    Ok((host, port, Some(fullname)))
+}
+
+/// Connect TCP to a Companion-Link target, retrying the exact same mDNS
+/// instance over `awdl0` if a port-0 LAN connection fails.
+pub async fn connect_tcp_target(host: &str, port: u16) -> Result<tokio::net::TcpStream> {
+    let (resolved_host, resolved_port, fullname) = companion_link_target(host, port).await?;
+    let addr = socket_target(&resolved_host, resolved_port).await?;
+    match tokio::net::TcpStream::connect(addr).await {
+        Ok(stream) => Ok(stream),
+        Err(lan_err) => {
+            if port == 0
+                && !resolved_host.contains('%')
+                && std::path::Path::new("/sys/class/net/awdl0").exists()
+            {
+                if let Some(name) = fullname.as_deref() {
+                    let (awdl_host, awdl_port, _) =
+                        resolve_on(Some("awdl0"), Some(name), Duration::from_secs(5))
+                            .await
+                            .context("LAN connection failed and no AWDL fallback was found")?;
+                    let awdl_addr = socket_target(&awdl_host, awdl_port).await?;
+                    return Ok(tokio::net::TcpStream::connect(awdl_addr).await?);
+                }
+            }
+            Err(lan_err.into())
+        }
+    }
 }
 fn normalized_address(s: &str) -> String {
     s.chars()
@@ -250,7 +279,7 @@ mod tests {
     async fn scope_and_override() {
         assert_eq!(
             companion_link_target("127.0.0.1", 1234).await.unwrap(),
-            ("127.0.0.1".into(), 1234)
+            ("127.0.0.1".into(), 1234, None)
         );
         let a = socket_target("fe80::1%lo", 1234).await.unwrap();
         assert!(matches!(a,SocketAddr::V6(v) if v.scope_id()>0));
