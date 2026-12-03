@@ -80,11 +80,9 @@ Equally consistent with the log: the type-12 scan filter (a 22-byte payload,
 masked as `<private>` at `--info` level) simply not matching our advert's
 shape; failed authentication inside the Handoff stack (which logs nothing at
 `--info`); or a rule keyed to the advertiser being a known Apple-ID device
-rather than BLE pairing per se. Telling these apart needs a capture with
-`sudo log config --mode "private_data:on"` on the Mac to read the unmasked
-scan-filter bytes and any sharingd auth lines -- not done; needs Cristi's own
-decision since it requires his sudo on his machine, and the capture may show
-more identifying log content once unmasked.
+rather than BLE pairing per se. (Note: `sudo log config --mode "private_data:on"`
+was later tested on macOS 26.1 and rejected with `log: Invalid Modes`; see the
+`Enable-Private-Data` configuration profile update below.)
 
 Either way, closing this gap is a different, likely harder problem than the
 mDNS/TXT/key bugs above, and separate from AWDL (still itself unvalidated for

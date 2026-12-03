@@ -28,16 +28,32 @@ if [ ! -f "$RPIDENTITY" ]; then
     exit 1
 fi
 
-DIRK=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['dirk'])" "$RPIDENTITY")
-if [ "${#DIRK}" -ne 32 ]; then
-    echo "error: dirk in $RPIDENTITY is not 32 hex chars (got ${#DIRK})" >&2
+# Read dirk inside the elevated helper so the secret key never appears in sudo's
+# command arguments or sudo audit logs, and restore adapter power on error.
+sudo bash -c '
+set -euo pipefail
+rpidentity="$1"
+dirk=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"dirk\"])" "$rpidentity")
+if [ "${#dirk}" -ne 32 ]; then
+    echo "error: dirk in $rpidentity is not 32 hex chars (got ${#dirk})" >&2
     exit 1
 fi
-echo "Read dirk (${#DIRK} hex chars) from $RPIDENTITY, not printing it."
-
-sudo btmgmt power off
-sudo btmgmt privacy on "$DIRK"
-sudo btmgmt power on
+echo "Read dirk (${#dirk} hex chars) from $rpidentity, not printing it."
+powered_off=0
+cleanup() {
+    local rc=$?
+    if [ "$powered_off" -eq 1 ]; then
+        btmgmt power on >/dev/null 2>&1 || true
+    fi
+    exit "$rc"
+}
+trap cleanup EXIT
+btmgmt power off
+powered_off=1
+btmgmt privacy on "$dirk"
+btmgmt power on
+powered_off=0
+' _ "$RPIDENTITY"
 
 echo
 echo "=== current adapter settings ==="

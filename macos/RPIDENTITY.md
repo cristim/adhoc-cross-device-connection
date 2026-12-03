@@ -161,13 +161,12 @@ security dump-keychain 2>/dev/null | grep -iE 'rapport|remotepair|RPIdentity|all
 ```
 
 `macos/probe-edsk.js` does this: attach with `frida -n rapportd -l
-macos/probe-edsk.js` (SIP disabled). It hooks the same export call and logs
-`NULL` (SEP-protected) the same way the original one-liner did, but if the
-call ever returns actual data, it also reads out the raw bytes via
-`CFDataGetLength`/`CFDataGetBytePtr` and writes them to `edsk-dump.json` in
-the shape `rpidentity-to-json.py --from-self-dump` already expects --
-turning a positive diagnostic directly into something you can feed `ac-dc`
-on the next step, rather than needing a second pass to actually capture it.
+macos/probe-edsk.js` (SIP disabled). It hooks `SecKeyCopyExternalRepresentation`
+and logs only whether the observed export returned no data (`NULL`) or non-NULL
+data (plus its byte length), without writing private key material to disk.
+A `NULL` return alone means only that the observed export returned no data;
+confirming Secure Enclave backing requires inspecting the `CFErrorRef` and key
+attributes to verify the call targeted the Ed25519 signing key.
 
 **Interpretation:**
 - `NULL` / `errSecUnimplemented` / `kSecAttrTokenIDSecureEnclave` present →

@@ -421,17 +421,31 @@ pub async fn run_clipboard_broadcaster(
         tokio::select! {
             line = lines.next_line() => {
                 if line?.is_none() {
-                    let (wait, next) = next_respawn_backoff(respawn_backoff, spawned_at.elapsed());
-                    respawn_backoff = next;
-                    tracing::warn!(
-                        backoff_secs = wait.as_secs(),
-                        "wl-paste --watch exited (EOF on its stdout); respawning after backoff"
-                    );
-                    tokio::time::sleep(wait).await;
-                    let (new_child, new_lines) = spawn_wl_paste_watch()?;
-                    child = new_child;
-                    lines = new_lines;
-                    spawned_at = tokio::time::Instant::now();
+                    loop {
+                        let (wait, next) =
+                            next_respawn_backoff(respawn_backoff, spawned_at.elapsed());
+                        respawn_backoff = next;
+                        tracing::warn!(
+                            backoff_secs = wait.as_secs(),
+                            "wl-paste --watch exited (EOF on its stdout); respawning after backoff"
+                        );
+                        tokio::time::sleep(wait).await;
+                        match spawn_wl_paste_watch() {
+                            Ok((new_child, new_lines)) => {
+                                child = new_child;
+                                lines = new_lines;
+                                spawned_at = tokio::time::Instant::now();
+                                break;
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    error = %format!("{e:#}"),
+                                    "respawning wl-paste --watch failed; retrying after backoff"
+                                );
+                                spawned_at = tokio::time::Instant::now();
+                            }
+                        }
+                    }
                     continue;
                 }
                 // Re-pick every time: the Mac can rotate its active key
@@ -450,6 +464,8 @@ pub async fn run_clipboard_broadcaster(
                     }
                 };
                 let Some(digest) = clipboard_out::read_digest(&pb) else {
+                    last_activity = None;
+                    _adv_task = None;
                     continue;
                 };
                 if is_echo_of_last_pull(&echo_guard, &digest).await {

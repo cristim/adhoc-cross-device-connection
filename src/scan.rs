@@ -26,22 +26,37 @@ type SeenMap = Arc<Mutex<HashMap<String, CopySig>>>;
 
 type CopySig = (u16, [u8; 7]);
 
-/// Mark `sig` seen only when `send` delivered it, so a copy whose event was
-/// dropped (full queue) is retried by the next re-broadcast instead of suppressed.
-fn deliver_once(
+/// Atomically check and reserve `sig` for `key_id`, returning `None` if already
+/// seen or `Some(previous)` so a failed queue send can roll back via [`rollback_seen`].
+fn reserve_seen(
     seen: &mut HashMap<String, CopySig>,
     key_id: &str,
     sig: CopySig,
-    send: impl FnOnce() -> bool,
-) -> bool {
+) -> Option<Option<CopySig>> {
     if seen.get(key_id) == Some(&sig) {
-        return false;
+        return None;
     }
-    let sent = send();
-    if sent {
-        seen.insert(key_id.to_string(), sig);
+    Some(seen.insert(key_id.to_string(), sig))
+}
+
+/// Restore `prev` only if `sig` is still the active entry, so a newer copy
+/// recorded concurrently is never clobbered.
+fn rollback_seen(
+    seen: &mut HashMap<String, CopySig>,
+    key_id: &str,
+    sig: CopySig,
+    prev: Option<CopySig>,
+) {
+    if seen.get(key_id) == Some(&sig) {
+        match prev {
+            Some(old) => {
+                seen.insert(key_id.to_string(), old);
+            }
+            None => {
+                seen.remove(key_id);
+            }
+        }
     }
-    sent
 }
 
 #[derive(Debug, Clone)]
@@ -242,10 +257,12 @@ impl Worker {
 
         let counter = u16::from_le_bytes(ble.counter_iv);
         let sig = (counter, p.activity_hash);
-        // Collapse address rotation + re-broadcasts: one line per (device, copy).
-        if self.seen.lock().await.get(key_id) == Some(&sig) {
+        // Reserve the signature under the lock before awaiting `device_label`
+        // so concurrent followers for the same key cannot emit duplicate events;
+        // restore the previous signature if delivery fails.
+        let Some(prev) = reserve_seen(&mut *self.seen.lock().await, key_id, sig) else {
             return;
-        }
+        };
 
         let who = self.device_label(addr).await;
         let activity = p.activity_label();
@@ -256,7 +273,6 @@ impl Worker {
             activity = %activity,
             "CLIPBOARD AVAILABLE"
         );
-        let mut seen = self.seen.lock().await;
         if let Some(events) = &self.events {
             let mut raw_adv = Vec::with_capacity(6 + ble.ciphertext.len());
             let len = (4 + ble.ciphertext.len()) as u8;
@@ -270,28 +286,20 @@ impl Worker {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
-            deliver_once(&mut seen, key_id, sig, || {
-                match events.try_send(CopyEvent {
-                    device: who.clone(),
-                    key_id: key_id.into(),
-                    activity: activity.to_string(),
-                    raw_adv,
-                    flags: p.flags.raw,
-                    iv: ble.counter_iv,
-                    timestamp_ms,
-                }) {
-                    Ok(()) => true,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "copy event queue full or closed");
-                        false
-                    }
-                }
-            });
+            if let Err(e) = events.try_send(CopyEvent {
+                device: who.clone(),
+                key_id: key_id.into(),
+                activity: activity.to_string(),
+                raw_adv,
+                flags: p.flags.raw,
+                iv: ble.counter_iv,
+                timestamp_ms,
+            }) {
+                tracing::warn!(error = %e, "copy event queue full or closed");
+                rollback_seen(&mut *self.seen.lock().await, key_id, sig, prev);
+            }
         } else {
-            deliver_once(&mut seen, key_id, sig, || {
-                println!("📋  {who} copied — {activity}   [device key {key_id}]");
-                true
-            });
+            println!("📋  {who} copied — {activity}   [device key {key_id}]");
         }
     }
 
@@ -320,21 +328,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dropped_event_is_retried_by_the_next_rebroadcast() {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<u8>(1);
-        tx.try_send(0).unwrap();
+    fn dropped_event_is_retried_and_rollback_preserves_newer_signatures() {
         let mut seen = HashMap::new();
-        let sig = (7u16, [1u8; 7]);
+        let sig1 = (7u16, [1u8; 7]);
+        let sig2 = (8u16, [2u8; 7]);
 
-        assert!(!deliver_once(&mut seen, "k", sig, || tx
-            .try_send(1)
-            .is_ok()));
-        assert!(seen.is_empty(), "a dropped event must not be marked seen");
+        let prev = reserve_seen(&mut seen, "k", sig1).expect("first copy reserved");
+        assert!(
+            reserve_seen(&mut seen, "k", sig1).is_none(),
+            "concurrent duplicate must be suppressed while in flight"
+        );
+        rollback_seen(&mut seen, "k", sig1, prev);
+        assert!(
+            seen.is_empty(),
+            "a dropped event must not remain marked seen"
+        );
 
-        rx.try_recv().unwrap();
-        assert!(deliver_once(&mut seen, "k", sig, || tx.try_send(1).is_ok()));
-        assert!(!deliver_once(&mut seen, "k", sig, || panic!(
-            "duplicate sent"
-        )));
+        let prev1 = reserve_seen(&mut seen, "k", sig1).expect("retried copy reserved");
+        let _prev2 = reserve_seen(&mut seen, "k", sig2).expect("newer copy reserved");
+        // Late rollback of sig1 must not clobber sig2.
+        rollback_seen(&mut seen, "k", sig1, prev1);
+        assert_eq!(seen.get("k"), Some(&sig2));
     }
 }

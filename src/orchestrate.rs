@@ -197,14 +197,16 @@ pub async fn run_with_reporter(
                     return anyhow::Ok(());
                 }
                 let outcome = clipboard_out::copy_pasteboard(&board)?;
-                // Update echo suppression and dedupe memory only when a copy
-                // actually landed, so an empty pasteboard does not wipe the
-                // echo guard for a still-unprocessed prior pull.
+                // Update echo suppression and dedupe memory only when wl-copy
+                // actually updated Wayland; still publish a healthy status on
+                // empty or headless responses so a prior transient error clears.
                 if let Some(out) = outcome {
-                    if let Some((_, digest)) = incoming_key.as_ref() {
-                        *pull_echo.lock().await = Some(*digest);
+                    if out.spawned {
+                        if let Some((_, digest)) = incoming_key.as_ref() {
+                            *pull_echo.lock().await = Some(*digest);
+                        }
+                        *last_landed_from_mac.lock().await = incoming_key;
                     }
-                    *last_landed_from_mac.lock().await = incoming_key;
                     tracing::info!(
                         bytes = out.bytes,
                         copied = out.spawned,
@@ -214,8 +216,16 @@ pub async fn run_with_reporter(
                         status_tx.as_ref(),
                         ClipboardStatus {
                             available: true,
-                            state: "synced".into(),
-                            last_item_kind: Some(format!("{} ({} B)", out.uti, out.bytes)),
+                            state: if out.spawned {
+                                "synced".into()
+                            } else {
+                                "watching".into()
+                            },
+                            last_item_kind: if out.spawned {
+                                Some(format!("{} ({} B)", out.uti, out.bytes))
+                            } else {
+                                None
+                            },
                             last_error: None,
                         },
                     )
@@ -227,6 +237,17 @@ pub async fn run_with_reporter(
                             .status()
                             .await;
                     }
+                } else {
+                    report_status(
+                        status_tx.as_ref(),
+                        ClipboardStatus {
+                            available: true,
+                            state: "watching".into(),
+                            last_item_kind: None,
+                            last_error: None,
+                        },
+                    )
+                    .await;
                 }
                 anyhow::Ok(())
             })
