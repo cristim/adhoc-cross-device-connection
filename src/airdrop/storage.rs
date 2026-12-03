@@ -259,10 +259,7 @@ pub fn receive_cancel_with_limit(
                     // Clipboard copies stay small even when a transfer is many GiB.
                     if size <= 8 * 1024 * 1024
                         && clipboard_bytes + size as usize <= 8 * 1024 * 1024
-                        && matches!(
-                            path.extension().and_then(|s| s.to_str()),
-                            Some("txt" | "png" | "jpg" | "jpeg" | "gif" | "webp")
-                        )
+                        && is_clipboard_ext(&path)
                     {
                         let bytes = std::fs::read(&target)?;
                         clipboard_bytes += bytes.len();
@@ -337,6 +334,16 @@ pub fn receive_cancel_with_limit(
         clipboard,
     })
 }
+fn is_clipboard_ext(path: &Path) -> bool {
+    matches!(
+        path.extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("txt" | "png" | "jpg" | "jpeg" | "gif" | "webp")
+    )
+}
+
 fn pad(input: &mut impl Read, offset: &mut u64, align: u64) -> Result<()> {
     let n = (align - (*offset % align)) % align;
     let mut b = [0; 3];
@@ -393,5 +400,13 @@ mod tests {
     fn quota_rejection_names_the_quota_that_applied() {
         let error = bounded_copy(&[0u8; 10][..], &mut Vec::new(), 5).unwrap_err();
         assert!(error.to_string().contains("5 byte limit"), "{error}");
+    }
+
+    #[test]
+    fn clipboard_extension_check_is_case_insensitive() {
+        assert!(is_clipboard_ext(Path::new("IMG_1234.JPG")));
+        assert!(is_clipboard_ext(Path::new("Screenshot.PNG")));
+        assert!(is_clipboard_ext(Path::new("note.Txt")));
+        assert!(!is_clipboard_ext(Path::new("archive.ZIP")));
     }
 }

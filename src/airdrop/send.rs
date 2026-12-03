@@ -43,7 +43,7 @@ impl Client {
                 size,
             )
             .await?;
-        let value = Value::from_reader(std::io::Cursor::new(bytes))?;
+        let value = crate::pasteboard_archive::decode_plist_any_bounded(&bytes, 1024 * 1024)?;
         let name = value
             .as_dictionary()
             .and_then(|v| v.get("ReceiverComputerName"))

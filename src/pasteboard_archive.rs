@@ -5,7 +5,7 @@
 //! node-expansion budget, and checked `offset + size` end-exclusive slicing.
 
 use anyhow::{bail, ensure, Context, Result};
-use plist::stream::{BinaryReader, Event, OwnedEvent};
+use plist::stream::{BinaryReader, Event, OwnedEvent, Reader};
 use plist::{Dictionary, Uid, Value};
 use std::collections::HashSet;
 use std::io::Cursor;
@@ -17,23 +17,35 @@ const MAX_NODES: usize = 4096;
 const MAX_ARCHIVE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
 
+fn event_kind(event: &OwnedEvent) -> &'static str {
+    match event {
+        Event::StartArray(_) => "array",
+        Event::StartDictionary(_) => "dictionary",
+        Event::EndCollection => "end-collection",
+        Event::Boolean(_) => "boolean",
+        Event::Data(_) => "data",
+        Event::Date(_) => "date",
+        Event::Integer(_) => "integer",
+        Event::Real(_) => "real",
+        Event::String(_) => "string",
+        Event::Uid(_) => "uid",
+        _ => "other",
+    }
+}
+
 /// Builds a [`Value`] tree from one already-consumed stream `event`, pulling
 /// further events (for arrays/dictionaries) from `events`.
 ///
-/// `plist` 1.10.1's binary reader only rejects a reference back to an object
-/// still on its own resolution stack (a true cycle); a later, separate
-/// reference to an already-resolved object is parsed again from scratch. A
-/// small, acyclic but deeply reference-sharing plist can therefore expand
-/// exponentially once fully materialized by `Value::from_reader`, even though
-/// its wire size is bounded by `MAX_ARCHIVE_BYTES`. Walking the event stream
-/// ourselves and charging `node_budget`/depth here, before any `Value` tree
-/// exists, bounds that expansion the same way `Archive` already bounds the
-/// NSKeyedArchiver `$objects` graph built on top of it.
+/// `plist` 1.10.1's binary reader revisits shared offset-table objects on each
+/// reference, so an acyclic plist can amplify nodes or bytes far beyond its
+/// wire size. Charging both `node_budget` and `byte_budget` here bounds
+/// allocation before any owned `Value` tree exists.
 fn value_from_event(
     event: OwnedEvent,
     events: &mut impl Iterator<Item = Result<OwnedEvent, plist::Error>>,
     depth: usize,
     node_budget: &mut usize,
+    byte_budget: &mut usize,
 ) -> Result<Value> {
     *node_budget = node_budget
         .checked_sub(1)
@@ -49,7 +61,13 @@ fn value_from_event(
                 if matches!(next, Event::EndCollection) {
                     break;
                 }
-                items.push(value_from_event(next, events, depth + 1, node_budget)?);
+                items.push(value_from_event(
+                    next,
+                    events,
+                    depth + 1,
+                    node_budget,
+                    byte_budget,
+                )?);
             }
             Value::Array(items)
         }
@@ -62,8 +80,13 @@ fn value_from_event(
                     .context("plist event stream ended inside a dictionary")??;
                 let key = match key_event {
                     Event::EndCollection => break,
-                    Event::String(s) => s.into_owned(),
-                    other => bail!("non-string plist dictionary key: {other:?}"),
+                    Event::String(s) => {
+                        *byte_budget = byte_budget
+                            .checked_sub(s.len())
+                            .context("plist expanded byte budget exceeded while parsing")?;
+                        s.into_owned()
+                    }
+                    other => bail!("non-string plist dictionary key: {}", event_kind(&other)),
                 };
                 let value_event = events
                     .next()
@@ -72,24 +95,35 @@ fn value_from_event(
                     !matches!(value_event, Event::EndCollection),
                     "plist dictionary key missing its value"
                 );
-                let value = value_from_event(value_event, events, depth + 1, node_budget)?;
+                let value =
+                    value_from_event(value_event, events, depth + 1, node_budget, byte_budget)?;
                 dict.insert(key, value);
             }
             Value::Dictionary(dict)
         }
         Event::Boolean(b) => Value::Boolean(b),
-        Event::Data(d) => Value::Data(d.into_owned()),
+        Event::Data(d) => {
+            *byte_budget = byte_budget
+                .checked_sub(d.len())
+                .context("plist expanded byte budget exceeded while parsing")?;
+            Value::Data(d.into_owned())
+        }
         Event::Date(d) => Value::Date(d),
         Event::Integer(i) => Value::Integer(i),
         Event::Real(r) => Value::Real(r),
-        Event::String(s) => Value::String(s.into_owned()),
+        Event::String(s) => {
+            *byte_budget = byte_budget
+                .checked_sub(s.len())
+                .context("plist expanded byte budget exceeded while parsing")?;
+            Value::String(s.into_owned())
+        }
         Event::Uid(u) => Value::Uid(u),
-        other => bail!("unsupported plist event: {other:?}"),
+        other => bail!("unsupported plist event: {}", event_kind(&other)),
     })
 }
 
-/// Parses a binary plist into a [`Value`] with `MAX_NODES`/`MAX_DEPTH` charged
-/// during parsing rather than after, per [`value_from_event`].
+/// Parses a binary plist into a [`Value`] with `MAX_NODES`/`MAX_DEPTH` and
+/// `MAX_DECODED_BYTES` charged during parsing rather than after.
 fn decode_plist_bounded(bytes: &[u8]) -> Result<Value> {
     let mut events = BinaryReader::new(Cursor::new(bytes));
     let root = events
@@ -97,7 +131,26 @@ fn decode_plist_bounded(bytes: &[u8]) -> Result<Value> {
         .context("empty plist event stream")?
         .context("parsing binary plist")?;
     let mut node_budget = MAX_NODES;
-    let value = value_from_event(root, &mut events, 0, &mut node_budget)?;
+    let mut byte_budget = MAX_DECODED_BYTES;
+    let value = value_from_event(root, &mut events, 0, &mut node_budget, &mut byte_budget)?;
+    ensure!(
+        events.next().is_none(),
+        "plist event stream has trailing data after its root value"
+    );
+    Ok(value)
+}
+
+/// Parses an XML or binary plist into a [`Value`] while enforcing node, depth,
+/// and expanded-byte limits during streaming.
+pub(crate) fn decode_plist_any_bounded(bytes: &[u8], max_bytes: usize) -> Result<Value> {
+    let mut events = Reader::new(Cursor::new(bytes));
+    let root = events
+        .next()
+        .context("empty plist event stream")?
+        .context("parsing plist")?;
+    let mut node_budget = MAX_NODES;
+    let mut byte_budget = max_bytes;
+    let value = value_from_event(root, &mut events, 0, &mut node_budget, &mut byte_budget)?;
     ensure!(
         events.next().is_none(),
         "plist event stream has trailing data after its root value"
@@ -1064,5 +1117,73 @@ mod tests {
             msg.contains("node budget") && msg.contains("while parsing"),
             "expected a parse-time node budget error, got: {msg}"
         );
+    }
+
+    /// Minimal binary plist helper: writes `objects` with a 4-byte offset table
+    /// and 1-byte object refs so tests can craft shared-object references or
+    /// non-string dictionary keys directly.
+    fn craft_bplist(objects: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = b"bplist00".to_vec();
+        let mut offsets = Vec::with_capacity(objects.len());
+        for obj in objects {
+            offsets.push(out.len() as u32);
+            out.extend_from_slice(obj);
+        }
+        let offset_table_offset = out.len() as u64;
+        for off in offsets {
+            out.extend_from_slice(&off.to_be_bytes());
+        }
+        // 32-byte trailer: 6 unused, offset_int_size=4, object_ref_size=1,
+        // num_objects, top_object=0, offset_table_offset.
+        out.extend_from_slice(&[0u8; 6]);
+        out.push(4);
+        out.push(1);
+        out.extend_from_slice(&(objects.len() as u64).to_be_bytes());
+        out.extend_from_slice(&0u64.to_be_bytes());
+        out.extend_from_slice(&offset_table_offset.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn rejects_shared_object_byte_amplification_at_parse_time() {
+        // Object 0: array of 200 refs to object 1 (only 201 nodes < MAX_NODES).
+        let mut arr = vec![0xaf, 0x10, 200]; // array, 1-byte int count = 200
+        arr.extend(std::iter::repeat_n(1u8, 200));
+        // Object 1: 100 KiB Data blob -> wire size ~100 KiB, expanded ~20 MiB > MAX_DECODED_BYTES.
+        let blob_len: u32 = 100 * 1024;
+        let mut data = vec![0x4f, 0x12]; // data, 4-byte int length
+        data.extend_from_slice(&blob_len.to_be_bytes());
+        data.resize(data.len() + blob_len as usize, 0x41);
+
+        let bytes = craft_bplist(&[arr, data]);
+        assert!(bytes.len() < 200 * 1024);
+        let err = decode_plist_bounded(&bytes).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("byte budget"),
+            "expected parse-time byte budget error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn non_string_dictionary_key_error_does_not_leak_bytes() {
+        // Object 0: dict with 1 entry (key=obj 1, val=obj 2).
+        let dict = vec![0xd1, 1, 2];
+        // Object 1: Data containing secret text.
+        let secret = b"SECRET_KEY_BYTES";
+        let mut key_data = vec![0x4f, 0x10, secret.len() as u8];
+        key_data.extend_from_slice(secret);
+        // Object 2: boolean true.
+        let val = vec![0x09];
+
+        let bytes = craft_bplist(&[dict, key_data, val]);
+        let err = decode_plist_bounded(&bytes).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("non-string plist dictionary key: data"),
+            "got: {msg}"
+        );
+        assert!(!msg.contains("SECRET"), "key bytes leaked: {msg}");
+        assert!(!msg.contains("83"), "raw decimal bytes leaked: {msg}");
     }
 }

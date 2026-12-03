@@ -61,7 +61,7 @@ async fn firmware_peers_within(
     deadline: tokio::time::Instant,
 ) -> Result<Vec<(SocketAddr, String)>> {
     loop {
-        if let Ok(bytes) = std::fs::read(path) {
+        if let Ok(bytes) = tokio::fs::read(path).await {
             let found = firmware_peers(&bytes, unix_now()?, iface)?;
             if !found.is_empty() {
                 return Ok(found);
@@ -127,19 +127,23 @@ pub async fn browse(iface: &str, identity: &Path, seconds: u64) -> Result<Vec<Pe
         }
     }
     // Firmware service records provide endpoints even when peer mDNS is silent.
-    // The `awdlctl discoverable` child refreshes the file only once it has decoded
-    // service records, which routinely lands after the mDNS window closes: reading
-    // once made discovery a race that returned no peers whenever it read early.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
-    candidates.extend(
-        firmware_peers_within(std::path::Path::new(FIRMWARE_PEERS), iface, deadline).await?,
-    );
+    // Read once immediately; only poll for a full second window if mDNS + the
+    // immediate read left no non-self candidates.
+    let own_ip = own_link_local().await;
+    let own_id = super::service_id(identity).ok();
+    if let Ok(bytes) = tokio::fs::read(FIRMWARE_PEERS).await {
+        candidates.extend(firmware_peers(&bytes, unix_now()?, iface)?);
+    }
+    if needs_event_fallback(&mut candidates, own_ip, own_id.as_deref()) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
+        candidates.extend(
+            firmware_peers_within(std::path::Path::new(FIRMWARE_PEERS), iface, deadline).await?,
+        );
+    }
     // The AWDL driver can decode mDNS service records from management frames
     // even when a userspace mDNS socket does not receive the multicast packet.
     // Use those decoded SRV records as a fallback for Linux AWDL adapters.
     // Our own announcement must not count as a peer, or it suppresses the fallback.
-    let own_ip = own_link_local().await;
-    let own_id = super::service_id(identity).ok();
     if needs_event_fallback(&mut candidates, own_ip, own_id.as_deref()) {
         let lines = if unsafe { libc::geteuid() } == 0 {
             let output = tokio::process::Command::new("/usr/bin/awdlctl")
@@ -203,9 +207,6 @@ pub async fn browse(iface: &str, identity: &Path, seconds: u64) -> Result<Vec<Pe
             count = candidates.len(),
             "AWDL event fallback yielded candidates"
         );
-    }
-    if let Ok(own_id) = super::service_id(identity) {
-        candidates.retain(|_, inst| !is_own_instance(inst, &own_id));
     }
     let mut work = tokio::task::JoinSet::new();
     for (address, instance) in candidates.into_iter().take(32) {

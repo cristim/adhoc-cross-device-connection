@@ -10,7 +10,6 @@ mod storage;
 use crate::companion_client::{Pasteboard, PasteboardItem};
 use anyhow::{ensure, Context, Result};
 use std::{
-    io::Cursor,
     net::IpAddr,
     path::{Path, PathBuf},
     sync::Arc,
@@ -440,8 +439,11 @@ async fn connection(
         let result: Result<Reply> = async {
             match path.as_str() {
                 "/Discover" => {
-                    let value = plist::Value::from_reader(Cursor::new(&request_body))
-                        .context("invalid Discover plist")?;
+                    let value = crate::pasteboard_archive::decode_plist_any_bounded(
+                        &request_body,
+                        2 * 1024 * 1024,
+                    )
+                    .context("invalid Discover plist")?;
                     let dict = value
                         .as_dictionary()
                         .context("Discover must be a dictionary")?;
@@ -455,7 +457,10 @@ async fn connection(
                     }
                 }
                 "/Ask" => {
-                    let value = plist::Value::from_reader(Cursor::new(&request_body))?;
+                    let value = crate::pasteboard_archive::decode_plist_any_bounded(
+                        &request_body,
+                        2 * 1024 * 1024,
+                    )?;
                     let dict = value.as_dictionary().context("Ask must be a dictionary")?;
                     if visibility == VisibilityMode::ContactsOnly && !has_valid_sender_record(dict) {
                         Err(Unauthorized.into())
@@ -590,17 +595,21 @@ async fn connection(
                         serde_json::json!({"received":saved.directory,"files":saved.files,"bytes":saved.bytes,"copied":copied})
                     );
                     if notify {
-                        let _ = tokio::process::Command::new("notify-send")
-                            .args([
-                                "Airdrop-compatible received",
-                                &format!(
-                                    "Saved {} file(s) in {}",
-                                    saved.files,
-                                    saved.directory.display()
-                                ),
-                            ])
-                            .kill_on_drop(true)
-                            .spawn();
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(3),
+                            tokio::process::Command::new("notify-send")
+                                .args([
+                                    "Airdrop-compatible received",
+                                    &format!(
+                                        "Saved {} file(s) in {}",
+                                        saved.files,
+                                        saved.directory.display()
+                                    ),
+                                ])
+                                .kill_on_drop(true)
+                                .status(),
+                        )
+                        .await;
                     }
                     Ok(Reply::Body(Vec::new(), true))
                 }
@@ -1320,7 +1329,7 @@ mod upload_wire_tests {
             )
             .await
             .unwrap();
-        let resp_plist = plist::Value::from_reader(Cursor::new(resp_bytes)).unwrap();
+        let resp_plist = plist::Value::from_reader(std::io::Cursor::new(resp_bytes)).unwrap();
         assert_eq!(
             resp_plist
                 .as_dictionary()
