@@ -426,11 +426,23 @@ async fn serve_client(
                 lines: None,
             },
         };
-        write
-            .write_all(serde_json::to_string(&reply)?.as_bytes())
-            .await?;
-        write.write_all(b"\n").await?;
+        write_reply_with_timeout(&mut write, &reply, REPLY_WRITE_TIMEOUT).await?;
     }
+}
+
+const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn write_reply_with_timeout<W: AsyncWriteExt + Unpin>(
+    write: &mut W,
+    reply: &RadioReply,
+    timeout: Duration,
+) -> Result<()> {
+    let mut payload = serde_json::to_vec(reply)?;
+    payload.push(b'\n');
+    tokio::time::timeout(timeout, write.write_all(&payload))
+        .await
+        .context("radio daemon reply write timed out")??;
+    Ok(())
 }
 
 pub struct RemoteRadioClient {
@@ -776,5 +788,19 @@ mod tests {
             "lease leaked after oversized request frame"
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn stalled_reply_write_times_out_instead_of_hanging_forever() {
+        let (mut writer, _stalled_reader) = tokio::io::duplex(64);
+        let reply = RadioReply {
+            ok: true,
+            message: "ok".into(),
+            lines: Some(vec!["x".repeat(4096)]),
+        };
+        let err = write_reply_with_timeout(&mut writer, &reply, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("reply write timed out"));
     }
 }

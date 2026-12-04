@@ -141,16 +141,17 @@ pub async fn browse(iface: &str, identity: &Path, seconds: u64) -> Result<Vec<Pe
         candidates.extend(firmware_peers(&bytes, unix_now()?, iface)?);
     }
     drop_own(&mut candidates, own_ip, own_id.as_deref());
-    let probed: std::collections::BTreeSet<SocketAddr> = candidates.keys().copied().collect();
-    let mut peers = probe_candidates(candidates, identity).await;
+    let mut probed = std::collections::BTreeSet::new();
+    let initial_batch = take_probe_batch(candidates, &mut probed);
+    let mut peers = probe_candidates(initial_batch, identity).await;
 
-    // If no initial candidate answered `/Discover`, poll firmware records and
-    // run the AWDL management-frame event fallback so a stale mDNS entry
-    // cannot starve discovery of a reachable peer.
+    // If no initial candidate answered `/Discover`, poll firmware records first
+    // and probe any newly discovered endpoints; only skip the AWDL event
+    // capture if at least one late firmware candidate actually answers.
     if peers.is_empty() {
-        let mut fallback = BTreeMap::new();
+        let mut late_fw = BTreeMap::new();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
-        fallback.extend(
+        late_fw.extend(
             firmware_peers_within(
                 std::path::Path::new(FIRMWARE_PEERS),
                 iface,
@@ -161,7 +162,13 @@ pub async fn browse(iface: &str, identity: &Path, seconds: u64) -> Result<Vec<Pe
             )
             .await?,
         );
-        if needs_event_fallback(&mut fallback, own_ip, own_id.as_deref()) {
+        drop_own(&mut late_fw, own_ip, own_id.as_deref());
+        let fw_batch = take_probe_batch(late_fw, &mut probed);
+        if !fw_batch.is_empty() {
+            peers.extend(probe_candidates(fw_batch, identity).await);
+        }
+        if peers.is_empty() {
+            let mut event_candidates = BTreeMap::new();
             let lines = if unsafe { libc::geteuid() } == 0 {
                 let output = tokio::process::Command::new("/usr/bin/awdlctl")
                     .args(["events", "--seconds", &seconds.to_string()])
@@ -211,7 +218,7 @@ pub async fn browse(iface: &str, identity: &Path, seconds: u64) -> Result<Vec<Pe
                     };
                     let mut address = crate::discover::scope_address(ip.into(), iface)?;
                     address.set_port(port as u16);
-                    fallback.insert(
+                    event_candidates.insert(
                         address,
                         service["name"]
                             .as_str()
@@ -220,22 +227,43 @@ pub async fn browse(iface: &str, identity: &Path, seconds: u64) -> Result<Vec<Pe
                     );
                 }
             }
-            drop_own(&mut fallback, own_ip, own_id.as_deref());
-            fallback.retain(|addr, _| !probed.contains(addr));
+            drop_own(&mut event_candidates, own_ip, own_id.as_deref());
+            let ev_batch = take_probe_batch(event_candidates, &mut probed);
             tracing::debug!(
-                count = fallback.len(),
+                count = ev_batch.len(),
                 "AWDL event fallback yielded candidates"
             );
+            peers.extend(probe_candidates(ev_batch, identity).await);
         }
-        peers.extend(probe_candidates(fallback, identity).await);
     }
     peers.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(peers)
 }
 
+const MAX_PROBES: usize = 32;
+
+/// Select up to [`MAX_PROBES`] unprobed endpoints and mark only those
+/// dispatched addresses in `probed`, leaving overflow candidates eligible for
+/// later fallback rounds.
+fn take_probe_batch(
+    candidates: BTreeMap<SocketAddr, String>,
+    probed: &mut std::collections::BTreeSet<SocketAddr>,
+) -> BTreeMap<SocketAddr, String> {
+    let mut batch = BTreeMap::new();
+    for (address, instance) in candidates {
+        if batch.len() >= MAX_PROBES {
+            break;
+        }
+        if probed.insert(address) {
+            batch.insert(address, instance);
+        }
+    }
+    batch
+}
+
 async fn probe_candidates(candidates: BTreeMap<SocketAddr, String>, identity: &Path) -> Vec<Peer> {
     let mut work = tokio::task::JoinSet::new();
-    for (address, instance) in candidates.into_iter().take(32) {
+    for (address, instance) in candidates.into_iter().take(MAX_PROBES) {
         let id = identity.to_owned();
         work.spawn(async move {
             let name = tokio::time::timeout(
@@ -266,16 +294,6 @@ async fn probe_candidates(candidates: BTreeMap<SocketAddr, String>, identity: &P
 async fn own_link_local() -> Option<std::net::IpAddr> {
     let state = crate::health::radio().await.ok()?;
     state["link_local"].as_str()?.parse().ok()
-}
-
-/// Drop our own announcement first, then decide: it must not count as a peer.
-fn needs_event_fallback(
-    candidates: &mut BTreeMap<SocketAddr, String>,
-    own_ip: Option<std::net::IpAddr>,
-    own_id: Option<&str>,
-) -> bool {
-    drop_own(candidates, own_ip, own_id);
-    candidates.is_empty()
 }
 
 fn drop_own(
@@ -329,24 +347,20 @@ mod tests {
     }
 
     #[test]
-    fn only_our_own_announcement_still_triggers_the_event_fallback() {
-        let own_addr: SocketAddr = "[fe80::1%2]:8771".parse().unwrap();
-        let peer_addr: SocketAddr = "[fe80::2%2]:8771".parse().unwrap();
-        let mut only_us = BTreeMap::from([(own_addr, "us".to_string())]);
-        assert!(needs_event_fallback(
-            &mut only_us,
-            Some(own_addr.ip()),
-            None
-        ));
-        let mut with_peer = BTreeMap::from([
-            (own_addr, "us".to_string()),
-            (peer_addr, "peer".to_string()),
-        ]);
-        assert!(!needs_event_fallback(
-            &mut with_peer,
-            Some(own_addr.ip()),
-            None
-        ));
+    fn take_probe_batch_records_only_dispatched_endpoints() {
+        let mut candidates = BTreeMap::new();
+        for i in 1u16..=35 {
+            let addr: SocketAddr = format!("[fe80::{i:x}%2]:8771").parse().unwrap();
+            candidates.insert(addr, format!("peer-{i}"));
+        }
+        let mut probed = std::collections::BTreeSet::new();
+        let first = take_probe_batch(candidates.clone(), &mut probed);
+        assert_eq!(first.len(), MAX_PROBES);
+        assert_eq!(probed.len(), MAX_PROBES);
+        // The 3 overflow endpoints remain unprobed and are picked up on a later round.
+        let second = take_probe_batch(candidates, &mut probed);
+        assert_eq!(second.len(), 3);
+        assert_eq!(probed.len(), 35);
     }
 
     #[tokio::test]

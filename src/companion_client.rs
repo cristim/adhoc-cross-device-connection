@@ -389,7 +389,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             stream,
             channel,
             xid: 1,
-            peer_label: Some("transient".into()),
+            peer_label: None,
             pairing_id: None,
         })
     }
@@ -441,7 +441,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         .await
         .context("stage system_info: sending request")?;
         let resp = self.recv_response(xid, "system_info").await?;
-        tracing::debug!(?resp, "system_info response");
+        tracing::debug!(xid, "system_info response received");
         Ok(SystemInfo::from_value(&resp))
     }
 

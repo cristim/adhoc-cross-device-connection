@@ -79,7 +79,13 @@ pub async fn companion_link_target(host: &str, port: u16) -> Result<(String, u16
 pub async fn connect_tcp_target(host: &str, port: u16) -> Result<tokio::net::TcpStream> {
     let (resolved_host, resolved_port, fullname) = companion_link_target(host, port).await?;
     let addr = socket_target(&resolved_host, resolved_port).await?;
-    match tokio::net::TcpStream::connect(addr).await {
+    let lan = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::net::TcpStream::connect(addr),
+    )
+    .await
+    .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
+    match lan {
         Ok(stream) => Ok(stream),
         Err(lan_err) => {
             if port == 0
@@ -87,10 +93,15 @@ pub async fn connect_tcp_target(host: &str, port: u16) -> Result<tokio::net::Tcp
                 && std::path::Path::new("/sys/class/net/awdl0").exists()
             {
                 if let Some(name) = fullname.as_deref() {
-                    let (awdl_host, awdl_port, _) =
-                        resolve_on(Some("awdl0"), Some(name), Duration::from_secs(5))
-                            .await
-                            .context("LAN connection failed and no AWDL fallback was found")?;
+                    let (awdl_host, awdl_port, _) = resolve_on(
+                        Some("awdl0"),
+                        Some(name),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .with_context(|| {
+                        format!("LAN connection failed ({lan_err}) and no AWDL fallback was found")
+                    })?;
                     let awdl_addr = socket_target(&awdl_host, awdl_port).await?;
                     return Ok(tokio::net::TcpStream::connect(awdl_addr).await?);
                 }
@@ -133,7 +144,9 @@ pub async fn resolve_preferred(
 /// There is deliberately no BLE-address filter: the source address of a 0x0c
 /// advert does not reliably equal the `rpBA` the service publishes (it did not
 /// on a live Mac), so comparing them rejected the right device.
-/// Pair-Verify authenticates the peer.
+/// Pair-Verify authenticates the peer. When multiple paired Macs are on the
+/// same network and no `--instance` filter is configured, auto-pulls pull from
+/// whichever paired Mac answers LAN/AWDL discovery first.
 fn service_matches(fullname: &str, instance: Option<&str>) -> bool {
     match instance {
         Some(want) => fullname == want,

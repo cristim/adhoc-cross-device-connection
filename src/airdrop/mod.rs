@@ -251,12 +251,24 @@ fn board(entries: &[archive::Entry]) -> Pasteboard {
             .collect(),
     }
 }
+/// Plist node budget for `/Ask`: a sender may offer 4,096 files at 6 nodes
+/// per file dictionary plus top-level keys.
+const ASK_MAX_NODES: usize = 32_768;
+
+/// Longest link host accepted; keeps scheme plus host inside the shortest
+/// approval-prompt cut (128 characters in the Panel).
+const MAX_LINK_HOST_LEN: usize = 100;
+
 pub fn validate_http_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     ensure!(
         !trimmed.is_empty()
             && trimmed.len() <= 4096
-            && !trimmed.chars().any(|c| c.is_control() || c.is_whitespace()),
+            // Browsers end the authority at '\' for http(s), so the host shown
+            // in the approval prompt would differ from the host that opens.
+            && !trimmed
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '\\'),
         "unsupported link"
     );
     let rest = ["https://", "http://"]
@@ -275,7 +287,33 @@ pub fn validate_http_url(raw: &str) -> Result<String> {
         None => host_port.split(':').next().unwrap_or(""),
     };
     ensure!(!host.is_empty(), "link missing host");
+    // The approval prompt cuts the preview from the end; a host longer than
+    // this would lose its decisive trailing labels before the user sees them.
+    ensure!(host.len() <= MAX_LINK_HOST_LEN, "link host too long");
     Ok(trimmed.to_string())
+}
+
+/// Format an already-validated HTTP(S) URL for the approval prompt so userinfo
+/// credentials are omitted and the destination host appears before any
+/// truncated path/query suffix.
+fn format_link_preview(url: &str) -> String {
+    let sanitized = if let Some((scheme, rest)) = ["https://", "http://"].iter().find_map(|s| {
+        url.get(..s.len())
+            .filter(|p| p.eq_ignore_ascii_case(s))
+            .map(|_| (*s, &url[s.len()..]))
+    }) {
+        let split_at = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(split_at);
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        format!("{scheme}{host_port}{tail}")
+    } else {
+        url.to_string()
+    };
+    sanitized
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(256)
+        .collect()
 }
 
 async fn deliver(
@@ -457,9 +495,12 @@ async fn connection(
                     }
                 }
                 "/Ask" => {
-                    let value = crate::pasteboard_archive::decode_plist_any_bounded(
+                    // Sender supports up to 4,096 files (6 nodes per file dict
+                    // plus top-level keys); keep depth and 2 MiB byte caps.
+                    let value = crate::pasteboard_archive::decode_plist_any_bounded_with_nodes(
                         &request_body,
                         2 * 1024 * 1024,
+                        ASK_MAX_NODES,
                     )?;
                     let dict = value.as_dictionary().context("Ask must be a dictionary")?;
                     if visibility == VisibilityMode::ContactsOnly && !has_valid_sender_record(dict) {
@@ -490,12 +531,7 @@ async fn connection(
                                 ensure!(!urls.is_empty(), "Ask has no items");
                                 urls.iter()
                                     .take(512)
-                                    .map(|u| {
-                                        u.chars()
-                                            .filter(|c| !c.is_control())
-                                            .take(256)
-                                            .collect()
-                                    })
+                                    .map(|u| format_link_preview(u))
                                     .collect()
                             } else {
                                 dict.get("Files")
@@ -1362,6 +1398,27 @@ mod upload_wire_tests {
         assert!(validate_http_url("https:///no-host").is_err());
         assert!(validate_http_url("https://example.com/bad url").is_err());
     }
+
+    #[test]
+    fn validate_http_url_rejects_hosts_the_prompt_would_truncate() {
+        let long = format!("https://{}.evil.example/", "a.".repeat(60));
+        assert!(validate_http_url(&long).is_err());
+        let ok = format!("https://{}/", "a".repeat(MAX_LINK_HOST_LEN));
+        assert!(validate_http_url(&ok).is_ok());
+        let too_long = format!("https://{}/", "a".repeat(MAX_LINK_HOST_LEN + 1));
+        assert!(validate_http_url(&too_long).is_err());
+    }
+
+    #[test]
+    fn validate_http_url_rejects_backslash_host_confusion() {
+        for raw in [
+            r"https://evil.example\@bank.example/",
+            r"https://evil.example\bank.example/",
+            r"http://example.com/a\b",
+        ] {
+            assert!(validate_http_url(raw).is_err(), "{raw}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1592,5 +1649,53 @@ mod link_and_identity_tests {
         ] {
             assert!(validate_http_url(raw).is_ok(), "{raw}");
         }
+    }
+
+    #[test]
+    fn format_link_preview_strips_userinfo_and_shows_host_first() {
+        let long_user = "a".repeat(300);
+        let url = format!("https://{long_user}:secret@evil.example:8443/path?x=1");
+        let validated = validate_http_url(&url).unwrap();
+        let preview = format_link_preview(&validated);
+        assert!(preview.starts_with("https://evil.example:8443/path?x=1"));
+        assert!(!preview.contains("secret"));
+        assert!(!preview.contains(&long_user));
+    }
+
+    #[test]
+    fn ask_node_budget_accepts_large_sender_file_batch() {
+        let mut files = Vec::with_capacity(900);
+        for i in 0..900 {
+            let mut d = plist::Dictionary::new();
+            d.insert("FileName".into(), format!("f{i}.txt").into());
+            d.insert("FileBomPath".into(), format!("./f{i}.txt").into());
+            d.insert("FileIsDirectory".into(), false.into());
+            d.insert("ConvertMediaFormats".into(), 0.into());
+            d.insert("FileType".into(), "public.plain-text".into());
+            files.push(plist::Value::Dictionary(d));
+        }
+        let mut ask = plist::Dictionary::new();
+        ask.insert("SenderComputerName".into(), "Sender".into());
+        ask.insert("Files".into(), plist::Value::Array(files));
+        let mut bytes = Vec::new();
+        plist::Value::Dictionary(ask)
+            .to_writer_binary(&mut bytes)
+            .unwrap();
+        let decoded = crate::pasteboard_archive::decode_plist_any_bounded_with_nodes(
+            &bytes,
+            2 * 1024 * 1024,
+            ASK_MAX_NODES,
+        )
+        .unwrap();
+        assert_eq!(
+            decoded
+                .as_dictionary()
+                .unwrap()
+                .get("Files")
+                .and_then(plist::Value::as_array)
+                .unwrap()
+                .len(),
+            900
+        );
     }
 }

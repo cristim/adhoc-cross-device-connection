@@ -49,7 +49,7 @@ fn value_from_event(
 ) -> Result<Value> {
     *node_budget = node_budget
         .checked_sub(1)
-        .with_context(|| format!("plist node budget ({MAX_NODES}) exceeded while parsing"))?;
+        .context("plist node budget exceeded while parsing")?;
     Ok(match event {
         Event::StartArray(_) => {
             ensure!(depth < MAX_DEPTH, "plist nesting exceeds {MAX_DEPTH}");
@@ -143,12 +143,23 @@ fn decode_plist_bounded(bytes: &[u8]) -> Result<Value> {
 /// Parses an XML or binary plist into a [`Value`] while enforcing node, depth,
 /// and expanded-byte limits during streaming.
 pub(crate) fn decode_plist_any_bounded(bytes: &[u8], max_bytes: usize) -> Result<Value> {
+    decode_plist_any_bounded_with_nodes(bytes, max_bytes, MAX_NODES)
+}
+
+/// Like [`decode_plist_any_bounded`], with an explicit node budget for
+/// endpoints whose legitimate schema exceeds the default pasteboard limit
+/// (such as AirDrop `/Ask` batches of up to 4,096 files).
+pub(crate) fn decode_plist_any_bounded_with_nodes(
+    bytes: &[u8],
+    max_bytes: usize,
+    max_nodes: usize,
+) -> Result<Value> {
     let mut events = Reader::new(Cursor::new(bytes));
     let root = events
         .next()
         .context("empty plist event stream")?
         .context("parsing plist")?;
-    let mut node_budget = MAX_NODES;
+    let mut node_budget = max_nodes;
     let mut byte_budget = max_bytes;
     let value = value_from_event(root, &mut events, 0, &mut node_budget, &mut byte_budget)?;
     ensure!(

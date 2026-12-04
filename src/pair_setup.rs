@@ -325,6 +325,9 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = Result<String>>,
 {
+    if let Some(id) = client_pairing_id {
+        ensure!(!id.trim().is_empty(), "--pairing-id must not be blank");
+    }
     // M1: Method=0 (PairSetup), State=1, _pwTy=0 (Unspecified -> fixedPIN="public"),
     // _auTy=8 (SessionPaired -> server.flags=0x80 non-transient M1..M6).
     let mut m1 = Tlv8::new();
