@@ -10,6 +10,32 @@ it, closing the socket with no response. Found while verifying PR #10's fix
 for #18 (every other rejection path there now answers with 400/413/415/507).
 Orthogonal to that fix; not blocking.
 
+## Clipboard advert state: stale echo guard and cached advert (CodeRabbit 6174181947)
+
+`src/companion_server.rs` `run_clipboard_broadcaster` has three open edge
+cases. After a Mac pull replaces our advertised selection, the echo
+`continue` leaves the old advert and `last_activity` in place, so a
+keepalive can re-send the old hash. The empty-board branch stops the advert
+but does not clear `echo_guard` (created in `src/orchestrate.rs`), so the
+next local copy of the pulled content is suppressed. When reading a new
+selection fails, the old advert stays cached and the keepalive reseals and
+rebroadcasts it. The `(mime, digest)` pull dedupe in `src/orchestrate.rs` is
+deliberate: the advert counter was observed to rotate on timer
+re-broadcasts and no copy-generation field was seen in the advert, so a fix
+needs a design pass, not a tweak. Linux -> Mac delivery is a confirmed negative
+anyway (below), which limits the impact.
+
+## Daemon default paths still fall back to `/tmp` when `HOME` is unset
+
+`src/daemon.rs` `default_directory()` and `default_identity()` fall back to
+`/tmp` when `HOME` is unset, unlike `keystore::default_data_dir`, which now
+errors. `default_identity()` also accepts a relative `XDG_DATA_HOME` and
+`default_directory()` a relative `XDG_DOWNLOAD_DIR`. The AirDrop TLS
+identity is a private key. The daemon runs in `ac-dc-user.service`, where
+the user manager provides `HOME`, so the fallback is not reached in the
+shipped setup; running it as root uses a fixed identity path. Fix by
+returning a `Result` from both and failing the receive request.
+
 ## Linux -> Mac Universal Clipboard: the Mac never acts on our BLE advert
 
 `src/companion_server.rs`'s `run_clipboard_broadcaster` broadcasts a real
