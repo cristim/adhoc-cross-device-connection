@@ -218,6 +218,7 @@ enum Cmd {
     /// (mode 0600) only after you confirm the codes matched.
     ReceiveKey {
         /// Where to write the received key file (defaults to ~/.local/share/ac-dc/keys.json).
+        /// Its parent directory must be writable so the file can be written and renamed atomically.
         #[arg(short, long)]
         out: Option<PathBuf>,
         /// Also auto-pair over Companion-Link LAN mDNS if `ids_device_id` is included.
@@ -234,9 +235,9 @@ enum Cmd {
     },
     /// Milestone 2: pull Universal Clipboard content over companion-link.
     Pull {
-        /// Peer address; needs --port. Normally auto-discovered via mDNS.
-        #[arg(long, default_value = "127.0.0.1", requires = "port")]
-        host: String,
+        /// Peer address; needs a non-zero --port. Normally auto-discovered via mDNS.
+        #[arg(long, requires = "port")]
+        host: Option<String>,
         /// Peer companion-link TCP port (0 = auto-discover via LAN/AWDL mDNS).
         #[arg(long, default_value_t = 0)]
         port: u16,
@@ -250,7 +251,7 @@ enum Cmd {
         #[arg(long)]
         loopback: bool,
         /// Use Transient Pair-Setup M1..M4 (`Flags=0x10`, `fixedPIN="public"`),
-        /// which requires no exported `RPIdentity` keypair.
+        /// encrypting the connection without authenticating the peer's identity.
         #[arg(long)]
         transient: bool,
         /// Fresh JSONL from awdlctl events, used if mDNS resolution fails.
@@ -262,8 +263,10 @@ enum Cmd {
     /// Pair with a companion-link peer via PairSetup (`_auTy=8 SessionPaired`, `pin="public"`)
     /// and save `rpidentity.json`.
     Pair {
-        #[arg(long, default_value = "127.0.0.1", requires = "port")]
-        host: String,
+        /// Peer address; needs a non-zero --port. Normally auto-discovered via mDNS.
+        #[arg(long, requires = "port")]
+        host: Option<String>,
+        /// Peer companion-link TCP port (0 = auto-discover via LAN/AWDL mDNS).
         #[arg(long, default_value_t = 0)]
         port: u16,
         #[arg(long)]
@@ -540,7 +543,7 @@ async fn command(cmd: Cmd) -> Result<()> {
             advertise::broadcast(data, seconds, interval_ms).await?;
         }
         Cmd::Scan { keys } => {
-            let keys = keystore::resolve_path(keys, keystore::default_keys_path(), "keys.json");
+            let keys = keystore::resolve_path(keys, keystore::default_keys_path, "keys.json")?;
             let store = keystore::KeyStore::load(&keys)?;
             if store.is_empty() {
                 tracing::warn!("no keys loaded; adverts will be detected but not decrypted");
@@ -567,7 +570,20 @@ async fn command(cmd: Cmd) -> Result<()> {
             }
         }
         Cmd::ReceiveKey { out, auto_pair } => {
-            let out = out.unwrap_or_else(keystore::default_keys_path);
+            let out = match out {
+                Some(p) => p,
+                None => keystore::default_keys_path()?,
+            };
+            // Resolve the daemon credential paths before the BLE transfer, so a
+            // missing HOME fails now and not after the key was already received.
+            let auto_pair_paths = if auto_pair {
+                Some((
+                    keystore::default_rpidentity_path()?,
+                    keystore::default_keys_path()?,
+                ))
+            } else {
+                None
+            };
             tokio::select! {
                 r = transfer_ble::receive_key(&out) => r?,
                 _ = shutdown() => {
@@ -575,10 +591,9 @@ async fn command(cmd: Cmd) -> Result<()> {
                     return Ok(());
                 }
             }
-            if auto_pair {
+            if let Some((rp_out, daemon_keys)) = auto_pair_paths {
                 if let Ok(store) = keystore::KeyStore::load(&out) {
                     if let Some(ids_id) = store.ids_device_id {
-                        let rp_out = keystore::default_rpidentity_path();
                         println!("Auto-pairing over Companion-Link using IDS device {ids_id}...");
                         let paired = async {
                             let stream = discover::connect_tcp_target("127.0.0.1", 0).await?;
@@ -596,15 +611,7 @@ async fn command(cmd: Cmd) -> Result<()> {
                             paired.label,
                             rp_out.display()
                         );
-                        let daemon_keys = keystore::default_keys_path();
-                        let same_keys = match (
-                            std::fs::canonicalize(&out),
-                            std::fs::canonicalize(&daemon_keys),
-                        ) {
-                            (Ok(a), Ok(b)) => a == b,
-                            _ => out == daemon_keys,
-                        };
-                        if same_keys {
+                        if same_resolved_path(&out, &daemon_keys) {
                             println!(
                                 "{}",
                                 request_clipboard_start(daemon::default_socket()).await
@@ -625,7 +632,7 @@ async fn command(cmd: Cmd) -> Result<()> {
             }
         }
         Cmd::Decrypt { keys, data } => {
-            let keys = keystore::resolve_path(keys, keystore::default_keys_path(), "keys.json");
+            let keys = keystore::resolve_path(keys, keystore::default_keys_path, "keys.json")?;
             let store = keystore::KeyStore::load(&keys)?;
             let bytes = hex::decode(data.trim())?;
             let ble = advert::HandoffBle::parse(&bytes)
@@ -675,7 +682,10 @@ async fn command(cmd: Cmd) -> Result<()> {
                 return Ok(());
             }
 
-            let (host, port, fullname) = match discover::companion_link_target(&host, port).await {
+            let target_host = validate_explicit_endpoint(host.as_deref(), port)?;
+            let (host, port, fullname) = match discover::companion_link_target(&target_host, port)
+                .await
+            {
                 Ok(target) => target,
                 Err(e) => {
                     if let Some(path) = events {
@@ -699,13 +709,28 @@ async fn command(cmd: Cmd) -> Result<()> {
             let pull_ident = if transient {
                 None
             } else {
-                let rpidentity = keystore::resolve_path(
-                    None,
-                    keystore::default_rpidentity_path(),
-                    "rpidentity.json",
-                );
-                let keys = keystore::resolve_path(keys, keystore::default_keys_path(), "keys.json");
-                load_pull_identity(identity, rpidentity, keys)?
+                let (default_rp, default_keys) = if identity.is_none() && keys.is_none() {
+                    (
+                        Some(keystore::resolve_path(
+                            None,
+                            keystore::default_rpidentity_path,
+                            "rpidentity.json",
+                        )?),
+                        Some(keystore::resolve_path(
+                            None,
+                            keystore::default_keys_path,
+                            "keys.json",
+                        )?),
+                    )
+                } else {
+                    (None, None)
+                };
+                Some(load_pull_identity(
+                    identity,
+                    keys,
+                    default_rp,
+                    default_keys,
+                )?)
             };
             let first_attempt = match pull_ident.as_ref() {
                 Some(ident) => {
@@ -713,7 +738,11 @@ async fn command(cmd: Cmd) -> Result<()> {
                     companion_client::connect(&host, port, ident.clone()).await
                 }
                 None => {
-                    tracing::info!(%host, port, "connecting companion-link with Transient Pair-Setup (fixedPIN=\"public\")");
+                    tracing::warn!(
+                        %host,
+                        port,
+                        "connecting companion-link with Transient Pair-Setup (fixedPIN=\"public\"): encrypted but peer identity is NOT authenticated"
+                    );
                     companion_client::connect_transient(&host, port, "public").await
                 }
             };
@@ -731,9 +760,9 @@ async fn command(cmd: Cmd) -> Result<()> {
                     )
                     .await
                     .map_err(|_| lan_err)?;
-                    match pull_ident {
+                    match pull_ident.as_ref() {
                         Some(ident) => {
-                            companion_client::connect(&awdl_host, awdl_port, ident).await?
+                            companion_client::connect(&awdl_host, awdl_port, ident.clone()).await?
                         }
                         None => {
                             companion_client::connect_transient(&awdl_host, awdl_port, "public")
@@ -743,7 +772,13 @@ async fn command(cmd: Cmd) -> Result<()> {
                 }
                 Err(e) => return Err(e),
             };
-            tracing::info!(peer = ?session.peer_label(), "Pair-Verify authenticated");
+            if pull_ident.is_some() {
+                tracing::info!(peer = ?session.peer_label(), "Pair-Verify authenticated");
+            } else {
+                tracing::warn!(
+                    "Transient Pair-Setup connected (encrypted without peer identity authentication)"
+                );
+            }
             let peer = session
                 .system_info_exchange(&companion_client::SystemInfo {
                     name: "ac-dc (Linux)".into(),
@@ -762,9 +797,14 @@ async fn command(cmd: Cmd) -> Result<()> {
             pin_file,
             pairing_id,
         } => {
-            let out = out.unwrap_or_else(keystore::default_rpidentity_path);
+            let target_host = validate_explicit_endpoint(host.as_deref(), port)?;
+            let out = match out {
+                Some(p) => p,
+                None => keystore::default_rpidentity_path()?,
+            };
             let pairing_id = pairing_id.or_else(|| {
-                let kp = keystore::resolve_path(None, keystore::default_keys_path(), "keys.json");
+                let kp =
+                    keystore::resolve_path(None, keystore::default_keys_path, "keys.json").ok()?;
                 keystore::KeyStore::load(&kp)
                     .ok()
                     .and_then(|s| s.ids_device_id)
@@ -775,7 +815,12 @@ async fn command(cmd: Cmd) -> Result<()> {
                      Mac sharingd may reject clipboard pulls with -6708 unless the UUID is in IDSService.devices"
                 );
             }
-            let stream = discover::connect_tcp_target(&host, port).await?;
+            if pin_file.is_none() {
+                tracing::warn!(
+                    "pairing without --pin-file uses fixedPIN=\"public\" (trust on first use: the peer key is not authenticated, so pair only on a trusted LAN and pass --pin-file otherwise)"
+                );
+            }
+            let stream = discover::connect_tcp_target(&target_host, port).await?;
             stream.set_nodelay(true).ok();
             let paired =
                 pair_setup::run_pair_setup(stream, pairing_id.as_deref(), || async move {
@@ -801,17 +846,21 @@ async fn command(cmd: Cmd) -> Result<()> {
                 })
                 .await?;
             pair_setup::write_identity_json(&out, &paired)?;
+            use sha2::Digest;
+            let fp = hex::encode(&sha2::Sha256::digest(paired.peer_edpk.to_bytes())[..8]);
             println!(
-                "Paired with '{}' (pairing_id={}) and saved {}",
+                "Paired with '{}' (pairing_id={}, peer_key_sha256_prefix={fp}) and saved {}",
                 paired.label,
                 paired.pairing_id,
                 out.display()
             );
-            if out == keystore::default_rpidentity_path() {
-                println!(
-                    "{}",
-                    request_clipboard_start(daemon::default_socket()).await
-                );
+            if let Ok(default_rp) = keystore::default_rpidentity_path() {
+                if same_resolved_path(&out, &default_rp) {
+                    println!(
+                        "{}",
+                        request_clipboard_start(daemon::default_socket()).await
+                    );
+                }
             }
         }
         Cmd::Auto {
@@ -823,12 +872,12 @@ async fn command(cmd: Cmd) -> Result<()> {
             loopback,
             notify,
         } => {
-            let keys = keystore::resolve_path(keys, keystore::default_keys_path(), "keys.json");
+            let keys = keystore::resolve_path(keys, keystore::default_keys_path, "keys.json")?;
             let identity = keystore::resolve_path(
                 identity,
-                keystore::default_rpidentity_path(),
+                keystore::default_rpidentity_path,
                 "rpidentity.json",
-            );
+            )?;
             orchestrate::run(orchestrate::AutoConfig {
                 keys,
                 identity_path: identity,
@@ -844,25 +893,48 @@ async fn command(cmd: Cmd) -> Result<()> {
     Ok(())
 }
 
-/// The Pair-Verify identity for `pull`. Only when no identity was asked for and
-/// no `rpidentity.json` exists is it `None` (Transient Pair-Setup); a requested
-/// or existing identity that cannot be loaded is an error, never a silent
-/// downgrade to the public PIN, which authenticates no peer.
-fn load_pull_identity(
-    explicit: Option<PathBuf>,
-    rpidentity: PathBuf,
-    keys: PathBuf,
-) -> Result<Option<companion::PairingIdentity>> {
-    let strict = explicit.is_some() || rpidentity.exists();
-    let path = explicit.unwrap_or(if strict { rpidentity } else { keys });
-    match companion::PairingIdentity::load(&path) {
-        Ok(ident) => Ok(Some(ident)),
-        Err(e) if strict => Err(e.context(format!("load RPIdentity {}", path.display()))),
-        Err(e) => {
-            tracing::warn!(error = %e, "no RPIdentity found; falling back to Transient Pair-Setup (fixedPIN=\"public\")");
-            Ok(None)
+fn validate_explicit_endpoint(host: Option<&str>, port: u16) -> Result<String> {
+    match host {
+        Some(h) => {
+            anyhow::ensure!(port != 0, "--port must be non-zero when --host is given");
+            Ok(h.to_string())
         }
+        None => Ok("127.0.0.1".to_string()),
     }
+}
+
+fn same_resolved_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+/// The Pair-Verify identity for `pull`. Priority: explicit `--identity`, then
+/// explicit legacy `--keys`, then default `rpidentity.json` (if present), then
+/// default `keys.json` (if present). Never downgrades to public-PIN Transient
+/// Pair-Setup; callers must pass `--transient` explicitly.
+fn load_pull_identity(
+    explicit_identity: Option<PathBuf>,
+    explicit_keys: Option<PathBuf>,
+    default_rpidentity: Option<PathBuf>,
+    default_keys: Option<PathBuf>,
+) -> Result<companion::PairingIdentity> {
+    let path = if let Some(p) = explicit_identity {
+        p
+    } else if let Some(p) = explicit_keys {
+        p
+    } else if let Some(p) = default_rpidentity.filter(|p| p.exists()) {
+        p
+    } else if let Some(p) = default_keys.filter(|p| p.exists()) {
+        p
+    } else {
+        anyhow::bail!(
+            "no RPIdentity found; run `ac-dc pair` or pass --transient to connect without authenticating the peer"
+        );
+    };
+    companion::PairingIdentity::load(&path)
+        .map_err(|e| e.context(format!("load RPIdentity {}", path.display())))
 }
 
 /// Say how to finish pairing when the keys were already written but pairing failed.
@@ -953,6 +1025,26 @@ mod tests {
     }
 
     #[test]
+    fn same_resolved_path_sees_through_links_and_dot_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("keys.json");
+        std::fs::write(&real, b"{}").unwrap();
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let dotted = dir.path().join("./sub/../keys.json");
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        assert!(same_resolved_path(&real, &link));
+        assert!(same_resolved_path(&real, &dotted));
+        let other = dir.path().join("other.json");
+        std::fs::write(&other, b"{}").unwrap();
+        assert!(!same_resolved_path(&real, &other));
+        // Neither path exists: only literal equality counts.
+        let ghost = dir.path().join("ghost.json");
+        assert!(same_resolved_path(&ghost, &ghost));
+        assert!(!same_resolved_path(&ghost, &dir.path().join("ghost2.json")));
+    }
+
+    #[test]
     fn host_without_port_is_rejected() {
         assert!(parse(&["pull", "--host", "mac.local"]).is_err());
         assert!(parse(&["pair", "--host", "mac.local"]).is_err());
@@ -980,7 +1072,18 @@ mod tests {
         assert!(!auto_pair(&["receive-key", "--auto-pair=false"]));
     }
 
+    #[test]
+    fn explicit_host_rejects_port_zero() {
+        assert!(validate_explicit_endpoint(Some("mac-b.local"), 0).is_err());
+        assert_eq!(
+            validate_explicit_endpoint(Some("mac-b.local"), 49152).unwrap(),
+            "mac-b.local"
+        );
+        assert_eq!(validate_explicit_endpoint(None, 0).unwrap(), "127.0.0.1");
+    }
+
     const IDENTITY: &str = r#"{"ed_sk":"0101010101010101010101010101010101010101010101010101010101010101","peers":[]}"#;
+    const IDENTITY_B: &str = r#"{"ed_sk":"0202020202020202020202020202020202020202020202020202020202020202","peers":[]}"#;
 
     #[test]
     fn explicit_unreadable_identity_never_downgrades_to_transient() {
@@ -988,8 +1091,9 @@ mod tests {
         let missing = dir.path().join("missing.json");
         let err = load_pull_identity(
             Some(missing.clone()),
-            dir.path().join("rpidentity.json"),
-            dir.path().join("keys.json"),
+            None,
+            Some(dir.path().join("rpidentity.json")),
+            Some(dir.path().join("keys.json")),
         )
         .map(|_| ())
         .unwrap_err();
@@ -997,9 +1101,13 @@ mod tests {
 
         let bad = dir.path().join("bad.json");
         std::fs::write(&bad, "not json").unwrap();
-        assert!(
-            load_pull_identity(Some(bad), dir.path().join("rp"), dir.path().join("k")).is_err()
-        );
+        assert!(load_pull_identity(
+            Some(bad),
+            None,
+            Some(dir.path().join("rp")),
+            Some(dir.path().join("k"))
+        )
+        .is_err());
     }
 
     #[test]
@@ -1007,25 +1115,39 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let rp = dir.path().join("rpidentity.json");
         std::fs::write(&rp, "not json").unwrap();
-        assert!(load_pull_identity(None, rp, dir.path().join("keys.json")).is_err());
+        assert!(
+            load_pull_identity(None, None, Some(rp), Some(dir.path().join("keys.json"))).is_err()
+        );
     }
 
     #[test]
-    fn transient_only_when_no_identity_exists() {
+    fn missing_identity_errors_and_explicit_keys_outranks_default_rpidentity() {
         let dir = tempfile::tempdir().unwrap();
         let keys = dir.path().join("keys.json");
-        std::fs::write(&keys, r#"{"keys":[]}"#).unwrap();
         let rp = dir.path().join("rpidentity.json");
-        assert!(load_pull_identity(None, rp.clone(), keys.clone())
-            .unwrap()
-            .is_none());
+        // Neither file exists -> error (no silent fallback to public-PIN transient mode).
+        let err = load_pull_identity(None, None, Some(rp.clone()), Some(keys.clone()))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("--transient"));
+
+        // Default rpidentity exists -> used when neither --identity nor --keys is given.
         std::fs::write(&rp, IDENTITY).unwrap();
-        assert!(load_pull_identity(None, rp.clone(), keys.clone())
-            .unwrap()
-            .is_some());
-        assert!(load_pull_identity(Some(rp), dir.path().join("x"), keys)
-            .unwrap()
-            .is_some());
+        let default_loaded =
+            load_pull_identity(None, None, Some(rp.clone()), Some(keys.clone())).unwrap();
+        assert_eq!(default_loaded.signing.to_bytes(), [1u8; 32]);
+
+        // Explicit --keys takes precedence over default rpidentity.json.
+        let mac_b = dir.path().join("mac-b.json");
+        std::fs::write(&mac_b, IDENTITY_B).unwrap();
+        let explicit_keys =
+            load_pull_identity(None, Some(mac_b), Some(rp.clone()), Some(keys.clone())).unwrap();
+        assert_eq!(explicit_keys.signing.to_bytes(), [2u8; 32]);
+
+        // Explicit --identity takes precedence over everything.
+        let explicit_ident =
+            load_pull_identity(Some(rp), None, Some(dir.path().join("x")), Some(keys)).unwrap();
+        assert_eq!(explicit_ident.signing.to_bytes(), [1u8; 32]);
     }
 
     #[test]

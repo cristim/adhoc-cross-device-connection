@@ -57,18 +57,26 @@ pub struct KeyStore {
     pub keys: Vec<HandoffKey>,
 }
 
-pub fn default_data_dir() -> PathBuf {
-    let data_home = std::env::var_os("XDG_DATA_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/tmp"))
-                .join(".local/share")
-        });
-    data_home.join("ac-dc")
+fn data_dir_from_env(
+    xdg_data_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf> {
+    if let Some(dir) = xdg_data_home.map(Path::new).filter(|p| p.is_absolute()) {
+        return Ok(dir.join("ac-dc"));
+    }
+    if let Some(home) = home.map(Path::new).filter(|p| p.is_absolute()) {
+        return Ok(home.join(".local/share/ac-dc"));
+    }
+    anyhow::bail!(
+        "cannot determine per-user data directory: neither XDG_DATA_HOME nor HOME is set to an absolute path; pass an explicit credential path"
+    );
+}
+
+pub fn default_data_dir() -> Result<PathBuf> {
+    data_dir_from_env(
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
 }
 
 /// Replace `path` with `data` at mode 0600, keeping the old file until the new
@@ -94,28 +102,33 @@ pub fn write_private_atomic(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-pub fn default_keys_path() -> PathBuf {
-    default_data_dir().join("keys.json")
+pub fn default_keys_path() -> Result<PathBuf> {
+    Ok(default_data_dir()?.join("keys.json"))
 }
 
-pub fn default_rpidentity_path() -> PathBuf {
-    default_data_dir().join("rpidentity.json")
+pub fn default_rpidentity_path() -> Result<PathBuf> {
+    Ok(default_data_dir()?.join("rpidentity.json"))
 }
 
 /// Resolve an optional CLI path: explicit arg -> XDG data path (if present) ->
 /// legacy CWD path (if present) -> XDG data path.
-pub fn resolve_path(explicit: Option<PathBuf>, xdg_default: PathBuf, legacy_cwd: &str) -> PathBuf {
+pub fn resolve_path(
+    explicit: Option<PathBuf>,
+    xdg_default: impl FnOnce() -> Result<PathBuf>,
+    legacy_cwd: &str,
+) -> Result<PathBuf> {
     if let Some(p) = explicit {
-        return p;
+        return Ok(p);
     }
+    let xdg_default = xdg_default()?;
     if xdg_default.exists() {
-        return xdg_default;
+        return Ok(xdg_default);
     }
     let legacy = Path::new(legacy_cwd);
     if legacy.exists() {
-        return legacy.to_path_buf();
+        return Ok(legacy.to_path_buf());
     }
-    xdg_default
+    Ok(xdg_default)
 }
 
 impl KeyStore {
@@ -228,6 +241,30 @@ mod tests {
         assert_eq!(
             std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
             1
+        );
+    }
+
+    #[test]
+    fn default_data_dir_refuses_shared_tmp_fallback_and_relative_xdg() {
+        use std::ffi::OsStr;
+        assert!(data_dir_from_env(None, None).is_err());
+        assert!(data_dir_from_env(Some(OsStr::new("")), Some(OsStr::new(""))).is_err());
+        assert!(data_dir_from_env(Some(OsStr::new("relative")), None).is_err());
+        assert_eq!(
+            data_dir_from_env(
+                Some(OsStr::new("relative")),
+                Some(OsStr::new("/home/alice"))
+            )
+            .unwrap(),
+            PathBuf::from("/home/alice/.local/share/ac-dc")
+        );
+        assert_eq!(
+            data_dir_from_env(
+                Some(OsStr::new("/var/data")),
+                Some(OsStr::new("/home/alice"))
+            )
+            .unwrap(),
+            PathBuf::from("/var/data/ac-dc")
         );
     }
 }

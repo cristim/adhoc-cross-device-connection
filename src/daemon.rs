@@ -1207,15 +1207,37 @@ async fn apply_clipboard_status(
 }
 
 async fn start_clipboard_sync(state: Arc<Mutex<State>>) -> Reply {
-    let keys =
-        crate::keystore::resolve_path(None, crate::keystore::default_keys_path(), "keys.json");
-    let identity = crate::keystore::resolve_path(
-        None,
-        crate::keystore::default_rpidentity_path(),
-        "rpidentity.json",
-    );
+    let mut s = state.lock().await;
+    // A running task wins over the credential check: a repeat start must not
+    // overwrite a healthy clipboard status with "unpaired".
+    if s.clipboard_task.as_ref().is_some_and(|t| !t.is_finished()) {
+        return ok_reply(&s, "clipboard sync already running", None);
+    }
+
+    let paths =
+        crate::keystore::resolve_path(None, crate::keystore::default_keys_path, "keys.json")
+            .and_then(|keys| {
+                crate::keystore::resolve_path(
+                    None,
+                    crate::keystore::default_rpidentity_path,
+                    "rpidentity.json",
+                )
+                .map(|identity| (keys, identity))
+            });
+    let (keys, identity) = match paths {
+        Ok(p) => p,
+        Err(e) => {
+            s.snapshot.clipboard = Some(crate::ipc::ClipboardStatus {
+                available: false,
+                state: "error".into(),
+                last_item_kind: None,
+                last_error: Some(format!("{e:#}")),
+            });
+            s.publish();
+            return err_reply(&s, format!("clipboard sync credential paths: {e:#}"));
+        }
+    };
     if !keys.exists() || !identity.exists() {
-        let mut s = state.lock().await;
         s.snapshot.clipboard = Some(crate::ipc::ClipboardStatus {
             available: false,
             state: "unpaired".into(),
@@ -1224,11 +1246,6 @@ async fn start_clipboard_sync(state: Arc<Mutex<State>>) -> Reply {
         });
         s.publish();
         return err_reply(&s, "clipboard sync requires keys.json and rpidentity.json");
-    }
-
-    let mut s = state.lock().await;
-    if s.clipboard_task.as_ref().is_some_and(|t| !t.is_finished()) {
-        return ok_reply(&s, "clipboard sync already running", None);
     }
 
     s.clipboard_run += 1;
