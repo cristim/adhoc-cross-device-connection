@@ -179,7 +179,15 @@ pub async fn run_server(
         .with_context(|| format!("binding companion-link server on port {port}"))?;
     let local_port = listener.local_addr()?.port();
 
-    let mdns = ServiceDaemon::new().context("starting mDNS daemon for companion-link")?;
+    // Cleans up on every exit path (an accept error's `?`, pause dropping this
+    // future, a failed or half-done `register`, or the normal shutdown break
+    // below): mdns-sd's worker keeps running, and advertising once registered,
+    // until explicitly stopped, so the guard must exist before the first
+    // fallible step that follows `ServiceDaemon::new`.
+    let mut mdns_registration = MdnsRegistration {
+        mdns: ServiceDaemon::new().context("starting mDNS daemon for companion-link")?,
+        fullname: None,
+    };
     let mut props = HashMap::new();
     props.insert("rpMd".into(), "MacBookPro18,3".into());
     props.insert("rpVr".into(), "715.2".into());
@@ -218,14 +226,14 @@ pub async fn run_server(
     .context("building companion-link mDNS ServiceInfo")?
     .enable_addr_auto();
     let fullname = svc_info.get_fullname().to_string();
-    mdns.register(svc_info)
+    // Set before registering: `register` can enqueue the service and still
+    // return an error, and the drop must then unregister it.
+    mdns_registration.fullname = Some(fullname.clone());
+    mdns_registration
+        .mdns
+        .register(svc_info)
         .context("registering _companion-link._tcp.local.")?;
     tracing::info!(port = local_port, instance = %fullname, "companion-link server listening");
-    // Cleans up on every exit path (an accept error's `?`, pause dropping this
-    // future, or the normal shutdown break below), not only the one below:
-    // mdns-sd's worker keeps advertising until explicitly told to stop, so
-    // just letting `mdns` go out of scope would leave a closed port advertised.
-    let _mdns_registration = MdnsRegistration { mdns, fullname };
 
     let active_connections = Arc::new(tokio::sync::Semaphore::new(MAX_ACTIVE_CONNECTIONS));
     loop {
@@ -255,12 +263,15 @@ pub async fn run_server(
 /// outlive `run_server` no matter which path it exits through.
 struct MdnsRegistration {
     mdns: ServiceDaemon,
-    fullname: String,
+    /// Set once a registration may have been enqueued; `None` before that.
+    fullname: Option<String>,
 }
 
 impl Drop for MdnsRegistration {
     fn drop(&mut self) {
-        let _ = self.mdns.unregister(&self.fullname);
+        if let Some(fullname) = &self.fullname {
+            let _ = self.mdns.unregister(fullname);
+        }
         let _ = self.mdns.shutdown();
     }
 }
@@ -595,7 +606,7 @@ mod tests {
         let probe = mdns.clone();
         drop(MdnsRegistration {
             mdns,
-            fullname: "first._acdc-test._tcp.local.".to_string(),
+            fullname: Some("first._acdc-test._tcp.local.".to_string()),
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while probe.register(make_svc("second", 12346)).is_ok() {

@@ -309,11 +309,12 @@ async fn paste(
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .context("spawning wl-paste (is wl-clipboard installed?)")?;
     let mut stdout = child.stdout.take().context("wl-paste stdout missing")?;
+    let mut stderr = child.stderr.take().context("wl-paste stderr missing")?;
     tokio::time::timeout(deadline, async {
         let mut buf = Vec::new();
         (&mut stdout)
@@ -325,10 +326,29 @@ async fn paste(
             "clipboard exceeds {MAX_PASTE_BYTES} bytes"
         );
         let status = child.wait().await?;
-        anyhow::Ok(status.success().then_some(buf))
+        if status.success() {
+            return anyhow::Ok(Some(buf));
+        }
+        let mut err = Vec::new();
+        (&mut stderr).take(4096).read_to_end(&mut err).await?;
+        let err = String::from_utf8_lossy(&err);
+        // wl-paste exits non-zero both when nothing is selected and when it
+        // cannot reach the compositor; only the former is an empty clipboard.
+        if is_no_selection_message(&err) {
+            anyhow::Ok(None)
+        } else {
+            anyhow::bail!("wl-paste failed ({status}): {}", err.trim())
+        }
     })
     .await
     .map_err(|_| anyhow::anyhow!("wl-paste did not answer within {deadline:?}"))?
+}
+
+/// wl-paste's stderr (wl-clipboard 2.3.0) when the selection is empty or lacks
+/// the requested type.
+fn is_no_selection_message(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("nothing is copied") || lower.contains("not available as requested type")
 }
 
 /// Thin, side-effecting wrapper around the `wl-copy` process: spawn it (with an
@@ -511,6 +531,41 @@ esac"#;
     fn password_manager_hint_marks_a_selection_sensitive() {
         assert!(is_sensitive(&["text/plain", "x-kde-passwordManagerHint"]));
         assert!(!is_sensitive(&["text/plain", "image/png"]));
+    }
+
+    #[tokio::test]
+    async fn empty_selection_reads_as_an_empty_pasteboard() {
+        let script = r#"echo "Nothing is copied" >&2; exit 1"#;
+        let pb = read_with_script(script, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(pb.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_type_that_vanished_between_calls_reads_as_absent() {
+        // The selection changed after --list-types: the later --type read finds
+        // nothing, which is absence, not a failure.
+        let script = r#"case "$1" in
+  --list-types) printf 'text/plain;charset=utf-8\nTEXT\n' ;;
+  *) echo 'Clipboard content is not available as requested type "text/plain"' >&2; exit 1 ;;
+esac"#;
+        let pb = read_with_script(script, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(pb.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unreachable_compositor_is_an_error_not_an_empty_pasteboard() {
+        let script = r#"echo "Failed to connect to a Wayland server" >&2; exit 1"#;
+        let err = read_with_script(script, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Failed to connect"),
+            "got: {err:#}"
+        );
     }
 
     #[tokio::test]
