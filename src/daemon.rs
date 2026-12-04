@@ -467,7 +467,7 @@ async fn run_with_ops(socket: PathBuf, ops: Arc<dyn ServiceOps>, cfg: DaemonConf
     let auto_clip = cfg.auto_clipboard;
     let state = State::new(ops, cfg);
     if auto_clip {
-        let _ = start_clipboard_sync(state.clone()).await;
+        spawn_auto_clipboard(state.clone());
     }
     tracing::info!(path=%socket.display(), "ac-dc daemon listening");
     loop {
@@ -480,6 +480,20 @@ async fn run_with_ops(socket: PathBuf, ops: Arc<dyn ServiceOps>, cfg: DaemonConf
             }
         });
     }
+}
+
+/// Starts clipboard sync in the background at daemon startup. Awaiting it
+/// inline would keep the daemon from reaching `accept()` while the credential
+/// lookup touches a slow home directory, leaving Status and Stop unanswered.
+/// The run-id checks inside `start_clipboard_sync` still let a `clipboard_stop`
+/// invalidate a lookup that is in flight.
+fn spawn_auto_clipboard(state: Arc<Mutex<State>>) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let reply = start_clipboard_sync(state).await;
+        if !reply.ok {
+            tracing::debug!(message = %reply.message, "automatic clipboard start skipped");
+        }
+    })
 }
 
 async fn handle(stream: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
