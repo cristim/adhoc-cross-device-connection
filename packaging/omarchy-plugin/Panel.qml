@@ -59,6 +59,12 @@ Panel {
   property string receivePath: resolveDir(setting("directory", ""))
   property bool bleWake: Boolean(setting("bleWake", true))
   property bool contactsOnly: Boolean(setting("contactsOnly", false))
+  // Scope of the window the daemon is running now; contactsOnly stays the
+  // user's choice for the next window, whoever started the current one.
+  property bool activeContactsOnly: false
+  // True once a recipient was auto-selected or chosen; a later list never
+  // auto-selects again, so a vanished selection always needs a new choice.
+  property bool peerSelected: false
   property bool copyToClipboard: Boolean(setting("copyToClipboard", true))
   property string maxDiskPercentText: String(parseDiskPercent(setting("maxDiskPercent", 30)))
   property string settingsError: ""
@@ -93,7 +99,7 @@ Panel {
     if (root.phase === "offline") return "Daemon unavailable"
     if (root.phase === "starting") return "Starting AWDL radio…"
     if (root.phase === "receiving") {
-      var scope = root.contactsOnly ? "Contacts Only" : "Everyone"
+      var scope = root.activeContactsOnly ? "Contacts Only" : "Everyone"
       if (root.radioState.visible === true) return "Visible (" + scope + ")"
       if (root.radioState.visible === false) return "Receiver up (not advertising)"
       return "Receiving (" + scope + ")"
@@ -124,8 +130,8 @@ Panel {
       root.phase = root.sanitizeText(snap.phase || "idle", 32)
       root.windowState = snap.window || null
       root.radioState = snap.radio || ({ ready: false, visible: null, reason: "" })
-      if (snap.contacts_only !== undefined && root.receiving) {
-        root.contactsOnly = Boolean(snap.contacts_only)
+      if (snap.contacts_only !== undefined) {
+        root.activeContactsOnly = Boolean(snap.contacts_only)
       }
       if (snap.pending && typeof snap.pending === "object") {
         var items = Array.isArray(snap.pending.items) ? snap.pending.items.slice(0, 16) : []
@@ -153,7 +159,10 @@ Panel {
         for (var idx = 0; idx < list.length; idx++) {
           if (list[idx].address === prevAddr) { root.selectedPeer = idx; break }
         }
-        if (root.selectedPeer < 0 && list.length > 0) root.selectedPeer = 0
+        // Auto-select only the very first list; if the chosen device vanished,
+        // the user must choose again so prepared files never go to another device.
+        if (root.selectedPeer < 0 && !root.peerSelected && list.length > 0) root.selectedPeer = 0
+        if (root.selectedPeer >= 0) root.peerSelected = true
       }
       root.clipboardState = snap.clipboard || null
       root.lastError = snap.last_error ? root.sanitizeText(snap.last_error, 200) : ""
@@ -174,8 +183,9 @@ Panel {
       root.runCtl(["stop"])
       return
     }
-    var pct = parseInt(root.maxDiskPercentText.trim(), 10)
-    if (isNaN(pct) || pct < 1 || pct > 90) pct = 30
+    // The saved quota, not the draft in the settings field, which may be invalid.
+    var pct = parseDiskPercent(setting("maxDiskPercent", 30))
+    if (pct < 1 || pct > 90) pct = 30
     var args = [
       "receive",
       "--mode", root.selectedMode,
@@ -514,13 +524,13 @@ Panel {
             Button {
               Layout.fillWidth: true
               text: "Everyone"
-              selected: !root.contactsOnly
+              selected: root.receiving ? !root.activeContactsOnly : !root.contactsOnly
               onClicked: root.contactsOnly = false
             }
             Button {
               Layout.fillWidth: true
               text: "Contacts"
-              selected: root.contactsOnly
+              selected: root.receiving ? root.activeContactsOnly : root.contactsOnly
               onClicked: root.contactsOnly = true
             }
           }

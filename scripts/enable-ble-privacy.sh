@@ -21,7 +21,12 @@
 # rpidentity.sh), and sudo (btmgmt needs root).
 set -euo pipefail
 
-RPIDENTITY="${1:-$HOME/.local/share/ac-dc/rpidentity.json}"
+# Same data dir as the CLI: an absolute XDG_DATA_HOME, else ~/.local/share.
+case "${XDG_DATA_HOME:-}" in
+    /*) data_home="$XDG_DATA_HOME" ;;
+    *) data_home="$HOME/.local/share" ;;
+esac
+RPIDENTITY="${1:-$data_home/ac-dc/rpidentity.json}"
 if [ ! -f "$RPIDENTITY" ]; then
     echo "error: rpidentity.json not found at $RPIDENTITY" >&2
     echo "  (run 'ac-dc pair' first, or pass its path as the first argument)" >&2
@@ -36,6 +41,11 @@ rpidentity="$1"
 dirk=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))[\"dirk\"])" "$rpidentity")
 if [ "${#dirk}" -ne 32 ]; then
     echo "error: dirk in $rpidentity is not 32 hex chars (got ${#dirk})" >&2
+    exit 1
+fi
+if [ "$dirk" = "00000000000000000000000000000000" ]; then
+    echo "error: dirk in $rpidentity is the all-zero placeholder written by ac-dc pair" >&2
+    echo "  (this needs a nonzero dIRK that is already synced to the Mac)" >&2
     exit 1
 fi
 echo "Read dirk (${#dirk} hex chars) from $rpidentity, not printing it."

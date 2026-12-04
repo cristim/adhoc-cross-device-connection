@@ -62,7 +62,16 @@ ColumnLayout {
         required property var modelData
         Layout.fillWidth: true
         selected: index === section.selectedPeer
-        text: String(modelData.name || "Unknown").slice(0, 64)
+        text: {
+          var name = String(modelData.name || "Unknown").slice(0, 64)
+          for (var i = 0; i < section.peers.length; i++) {
+            if (i !== index && String(section.peers[i].name || "Unknown").slice(0, 64) === name) {
+              // Same name on two devices: show the endpoint so they can be told apart.
+              return name + " (" + String(modelData.address || modelData.instance || "").slice(0, 48) + ")"
+            }
+          }
+          return name
+        }
         onClicked: section.selectPeer(index)
       }
     }
