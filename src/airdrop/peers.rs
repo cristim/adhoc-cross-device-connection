@@ -142,14 +142,16 @@ pub async fn browse(iface: &str, identity: &Path, seconds: u64) -> Result<Vec<Pe
     }
     drop_own(&mut candidates, own_ip, own_id.as_deref());
     let mut probed = std::collections::BTreeSet::new();
-    let initial_batch = take_probe_batch(candidates, &mut probed);
+    let initial_batch = take_probe_batch(&candidates, &mut probed);
     let mut peers = probe_candidates(initial_batch, identity).await;
 
     // If no initial candidate answered `/Discover`, poll firmware records first
     // and probe any newly discovered endpoints; only skip the AWDL event
     // capture if at least one late firmware candidate actually answers.
     if peers.is_empty() {
-        let mut late_fw = BTreeMap::new();
+        // Start from the mDNS candidates that were not dispatched yet (more
+        // than MAX_PROBES were found), so overflow endpoints get their round.
+        let mut late_fw = candidates;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
         late_fw.extend(
             firmware_peers_within(
@@ -163,7 +165,7 @@ pub async fn browse(iface: &str, identity: &Path, seconds: u64) -> Result<Vec<Pe
             .await?,
         );
         drop_own(&mut late_fw, own_ip, own_id.as_deref());
-        let fw_batch = take_probe_batch(late_fw, &mut probed);
+        let fw_batch = take_probe_batch(&late_fw, &mut probed);
         if !fw_batch.is_empty() {
             peers.extend(probe_candidates(fw_batch, identity).await);
         }
@@ -228,7 +230,7 @@ pub async fn browse(iface: &str, identity: &Path, seconds: u64) -> Result<Vec<Pe
                 }
             }
             drop_own(&mut event_candidates, own_ip, own_id.as_deref());
-            let ev_batch = take_probe_batch(event_candidates, &mut probed);
+            let ev_batch = take_probe_batch(&event_candidates, &mut probed);
             tracing::debug!(
                 count = ev_batch.len(),
                 "AWDL event fallback yielded candidates"
@@ -246,7 +248,7 @@ const MAX_PROBES: usize = 32;
 /// dispatched addresses in `probed`, leaving overflow candidates eligible for
 /// later fallback rounds.
 fn take_probe_batch(
-    candidates: BTreeMap<SocketAddr, String>,
+    candidates: &BTreeMap<SocketAddr, String>,
     probed: &mut std::collections::BTreeSet<SocketAddr>,
 ) -> BTreeMap<SocketAddr, String> {
     let mut batch = BTreeMap::new();
@@ -254,8 +256,8 @@ fn take_probe_batch(
         if batch.len() >= MAX_PROBES {
             break;
         }
-        if probed.insert(address) {
-            batch.insert(address, instance);
+        if probed.insert(*address) {
+            batch.insert(*address, instance.clone());
         }
     }
     batch
@@ -354,11 +356,11 @@ mod tests {
             candidates.insert(addr, format!("peer-{i}"));
         }
         let mut probed = std::collections::BTreeSet::new();
-        let first = take_probe_batch(candidates.clone(), &mut probed);
+        let first = take_probe_batch(&candidates, &mut probed);
         assert_eq!(first.len(), MAX_PROBES);
         assert_eq!(probed.len(), MAX_PROBES);
         // The 3 overflow endpoints remain unprobed and are picked up on a later round.
-        let second = take_probe_batch(candidates, &mut probed);
+        let second = take_probe_batch(&candidates, &mut probed);
         assert_eq!(second.len(), 3);
         assert_eq!(probed.len(), 35);
     }

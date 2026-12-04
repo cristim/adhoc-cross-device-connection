@@ -74,18 +74,30 @@ pub async fn companion_link_target(host: &str, port: u16) -> Result<(String, u16
     Ok((host, port, Some(fullname)))
 }
 
+const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
+
+async fn within_deadline<T>(
+    attempt: impl std::future::Future<Output = std::io::Result<T>>,
+    deadline: Duration,
+) -> std::io::Result<T> {
+    tokio::time::timeout(deadline, attempt)
+        .await
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+}
+
+async fn connect_with_deadline(
+    addr: SocketAddr,
+    deadline: Duration,
+) -> std::io::Result<tokio::net::TcpStream> {
+    within_deadline(tokio::net::TcpStream::connect(addr), deadline).await
+}
+
 /// Connect TCP to a Companion-Link target, retrying the exact same mDNS
 /// instance over `awdl0` if a port-0 LAN connection fails.
 pub async fn connect_tcp_target(host: &str, port: u16) -> Result<tokio::net::TcpStream> {
     let (resolved_host, resolved_port, fullname) = companion_link_target(host, port).await?;
     let addr = socket_target(&resolved_host, resolved_port).await?;
-    let lan = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio::net::TcpStream::connect(addr),
-    )
-    .await
-    .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()));
-    match lan {
+    match connect_with_deadline(addr, CONNECT_DEADLINE).await {
         Ok(stream) => Ok(stream),
         Err(lan_err) => {
             if port == 0
@@ -103,7 +115,11 @@ pub async fn connect_tcp_target(host: &str, port: u16) -> Result<tokio::net::Tcp
                         format!("LAN connection failed ({lan_err}) and no AWDL fallback was found")
                     })?;
                     let awdl_addr = socket_target(&awdl_host, awdl_port).await?;
-                    return Ok(tokio::net::TcpStream::connect(awdl_addr).await?);
+                    return connect_with_deadline(awdl_addr, CONNECT_DEADLINE)
+                        .await
+                        .with_context(|| {
+                            format!("LAN connection failed ({lan_err}) and the AWDL fallback connect failed")
+                        });
                 }
             }
             Err(lan_err.into())
@@ -167,6 +183,11 @@ fn pick_address(mut addrs: Vec<IpAddr>, iface: Option<&str>) -> Result<Option<So
     }
 }
 
+/// Resolve the first eligible Companion-Link service with a usable address.
+/// This only selects an endpoint: it does not check that the device behind it
+/// is paired, and if an unpaired Mac resolves first the next candidate is not
+/// tried. Authentication is a separate step (Pair-Verify) that runs after the
+/// connection is made.
 pub async fn resolve_on(
     iface: Option<&str>,
     instance: Option<&str>,
@@ -288,6 +309,24 @@ pub async fn run(iface: Option<&str>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn within_deadline_turns_an_unanswered_attempt_into_a_timeout() {
+        // A future that never completes stands in for an endpoint that never
+        // answers, independent of the host's network.
+        let started = std::time::Instant::now();
+        let res = within_deadline(
+            std::future::pending::<std::io::Result<()>>(),
+            Duration::from_millis(50),
+        )
+        .await;
+        assert_eq!(res.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        let ok = within_deadline(async { Ok(7) }, Duration::from_secs(5)).await;
+        assert_eq!(ok.unwrap(), 7);
+    }
+
     #[tokio::test]
     async fn scope_and_override() {
         assert_eq!(
