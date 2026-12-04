@@ -276,6 +276,10 @@ struct State {
     receive_task: Option<tokio::task::JoinHandle<()>>,
     receive_cancel: Option<watch::Sender<bool>>,
     receive_run: u64,
+    /// Bumped by every Stop. A receive that was admitted and is still running
+    /// its off-lock precheck compares it afterwards and gives up if a Stop
+    /// replied in between, so it cannot start after that Stop.
+    stop_epoch: u64,
     receive_stopping: bool,
     send_task: Option<tokio::task::JoinHandle<()>>,
     send_cancel: Option<watch::Sender<bool>>,
@@ -310,6 +314,7 @@ impl State {
             receive_task: None,
             receive_cancel: None,
             receive_run: 0,
+            stop_epoch: 0,
             receive_stopping: false,
             send_task: None,
             send_cancel: None,
@@ -581,6 +586,16 @@ fn resolve_receive_mode(request: &Request) -> ReceiveMode {
 }
 
 async fn start_receive(state: Arc<Mutex<State>>, request: Request) -> Reply {
+    start_receive_with(state, request, || async {}).await
+}
+
+/// `between` runs after the off-lock precheck and before the state lock is
+/// retaken; tests use it to land a Stop in that window.
+async fn start_receive_with<F, Fut>(state: Arc<Mutex<State>>, request: Request, between: F) -> Reply
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     let mode = resolve_receive_mode(&request);
     let seconds = request.seconds.unwrap_or(600);
     let ble_wake = request.ble_wake.unwrap_or(true);
@@ -589,7 +604,10 @@ async fn start_receive(state: Arc<Mutex<State>>, request: Request) -> Reply {
         .max_disk_percent
         .unwrap_or(airdrop::DEFAULT_MAX_DISK_PERCENT);
     let copy_to_clipboard = request.copy_to_clipboard.unwrap_or(true);
-    let identity = state.lock().await.cfg.identity.clone();
+    let (identity, admitted_epoch) = {
+        let s = state.lock().await;
+        (s.cfg.identity.clone(), s.stop_epoch)
+    };
     // The identity and contacts reads touch the user's home directory, so they
     // run off the async executor and outside the State lock; a slow disk must
     // not stall status, stop and cancel. The state rechecks below still run
@@ -627,9 +645,13 @@ async fn start_receive(state: Arc<Mutex<State>>, request: Request) -> Reply {
     })
     .await
     .unwrap_or_else(|e| Err(format!("receive precheck failed: {e}")));
+    between().await;
     let mut s = state.lock().await;
     if let Err(message) = precheck {
         return err_reply(&s, message);
+    }
+    if s.stop_epoch != admitted_epoch {
+        return err_reply(&s, "receive was stopped before it started; retry");
     }
     let directory = request
         .directory
@@ -879,6 +901,7 @@ const TEARDOWN_WAIT: Duration = Duration::from_secs(3);
 async fn stop(state: Arc<Mutex<State>>) -> Reply {
     let (cancel, task) = {
         let mut s = state.lock().await;
+        s.stop_epoch += 1;
         s.receive_run += 1;
         let cancel = s.receive_cancel.take();
         let task = s.receive_task.take();
@@ -1171,6 +1194,9 @@ async fn start_send(state: Arc<Mutex<State>>, request: Request) -> Reply {
                     // raised counter next to a still-active transfer.
                     st.snapshot.last_send_succeeded += 1;
                     st.snapshot.active_transfer = None;
+                    // Publish now: `subscribe` reads the last published value,
+                    // not `snapshot`, and teardown below can take a while.
+                    st.publish();
                     send_recorded = true;
                 }
             }
@@ -1236,25 +1262,62 @@ async fn apply_clipboard_status(
 }
 
 async fn start_clipboard_sync(state: Arc<Mutex<State>>) -> Reply {
-    let mut s = state.lock().await;
+    start_clipboard_sync_with(state, || async {}).await
+}
+
+/// `between` runs after the credential lookup and before the state lock is
+/// retaken; tests use it to land a Stop in that window.
+async fn start_clipboard_sync_with<F, Fut>(state: Arc<Mutex<State>>, between: F) -> Reply
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
     // A running task wins over the credential check: a repeat start must not
     // overwrite a healthy clipboard status with "unpaired".
+    let admitted_run = {
+        let s = state.lock().await;
+        if s.clipboard_task.as_ref().is_some_and(|t| !t.is_finished()) {
+            return ok_reply(&s, "clipboard sync already running", None);
+        }
+        s.clipboard_run
+    };
+
+    // Path resolution and the existence checks touch the home directory, so
+    // they run off the executor and outside the State lock.
+    let located = tokio::task::spawn_blocking(|| -> Result<(PathBuf, PathBuf, bool)> {
+        let keys =
+            crate::keystore::resolve_path(None, crate::keystore::default_keys_path, "keys.json")?;
+        let identity = crate::keystore::resolve_path(
+            None,
+            crate::keystore::default_rpidentity_path,
+            "rpidentity.json",
+        )?;
+        let present = keys.exists() && identity.exists();
+        Ok((keys, identity, present))
+    })
+    .await
+    .unwrap_or_else(|e| Err(anyhow::anyhow!("credential lookup failed: {e}")));
+    between().await;
+
+    let mut s = state.lock().await;
     if s.clipboard_task.as_ref().is_some_and(|t| !t.is_finished()) {
         return ok_reply(&s, "clipboard sync already running", None);
     }
-
-    let paths =
-        crate::keystore::resolve_path(None, crate::keystore::default_keys_path, "keys.json")
-            .and_then(|keys| {
-                crate::keystore::resolve_path(
-                    None,
-                    crate::keystore::default_rpidentity_path,
-                    "rpidentity.json",
-                )
-                .map(|identity| (keys, identity))
+    if s.clipboard_run != admitted_run {
+        return err_reply(&s, "clipboard sync changed while starting; retry");
+    }
+    let (keys, identity) = match located {
+        Ok((keys, identity, true)) => (keys, identity),
+        Ok((_, _, false)) => {
+            s.snapshot.clipboard = Some(crate::ipc::ClipboardStatus {
+                available: false,
+                state: "unpaired".into(),
+                last_item_kind: None,
+                last_error: Some("Run ac-dc receive-key & ac-dc pair".into()),
             });
-    let (keys, identity) = match paths {
-        Ok(p) => p,
+            s.publish();
+            return err_reply(&s, "clipboard sync requires keys.json and rpidentity.json");
+        }
         Err(e) => {
             s.snapshot.clipboard = Some(crate::ipc::ClipboardStatus {
                 available: false,
@@ -1266,16 +1329,6 @@ async fn start_clipboard_sync(state: Arc<Mutex<State>>) -> Reply {
             return err_reply(&s, format!("clipboard sync credential paths: {e:#}"));
         }
     };
-    if !keys.exists() || !identity.exists() {
-        s.snapshot.clipboard = Some(crate::ipc::ClipboardStatus {
-            available: false,
-            state: "unpaired".into(),
-            last_item_kind: None,
-            last_error: Some("Run ac-dc receive-key & ac-dc pair".into()),
-        });
-        s.publish();
-        return err_reply(&s, "clipboard sync requires keys.json and rpidentity.json");
-    }
 
     s.clipboard_run += 1;
     let my_run = s.clipboard_run;
@@ -2037,11 +2090,15 @@ mod tests {
         // The transfer has finished and the task is now inside radio teardown.
         stop_started.notified().await;
         {
-            // Any snapshot published during teardown must already be consistent:
-            // success counted and the transfer no longer active.
+            // The published snapshot (what `subscribe` serves) must already be
+            // consistent during teardown: success counted, transfer not active.
             let s = state.lock().await;
             assert_eq!(s.snapshot.last_send_succeeded, 1);
             assert!(s.snapshot.active_transfer.is_none());
+            let published = s.tx.subscribe();
+            let seen = published.borrow();
+            assert_eq!(seen.last_send_succeeded, 1);
+            assert!(seen.active_transfer.is_none());
         }
         let cancel = tokio::spawn(cancel_send(state.clone()));
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2054,6 +2111,37 @@ mod tests {
             "a send that completed before Cancel was reported as not succeeded"
         );
         assert!(s.snapshot.active_transfer.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_the_receive_precheck_prevents_the_receive_from_starting() {
+        let state = test_state(Arc::new(MockOps::new()));
+        let stopper = state.clone();
+        let reply = start_receive_with(state.clone(), request("receive"), move || async move {
+            // The Stop lands while the receive is between admission and install.
+            assert!(stop(stopper).await.ok);
+        })
+        .await;
+        assert!(!reply.ok, "a receive admitted before a Stop started anyway");
+        assert!(reply.message.contains("stopped before it started"));
+        assert!(state.lock().await.receive_task.is_none());
+
+        // A receive admitted after the Stop still starts.
+        let reply = start_receive(state.clone(), request("receive")).await;
+        assert!(reply.ok, "{}", reply.message);
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_the_clipboard_credential_lookup_prevents_the_start() {
+        let state = test_state(Arc::new(MockOps::new()));
+        let stopper = state.clone();
+        let reply = start_clipboard_sync_with(state.clone(), move || async move {
+            stop_clipboard_sync(stopper).await;
+        })
+        .await;
+        assert!(!reply.ok);
+        assert!(reply.message.contains("changed while starting"));
+        assert!(state.lock().await.clipboard_task.is_none());
     }
 
     #[tokio::test]
