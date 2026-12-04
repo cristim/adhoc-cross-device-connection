@@ -747,7 +747,7 @@ pub async fn run(c: Config) -> Result<()> {
             bundle.record.is_some(),
             "Contacts Only mode requires validation_record.cms in identity directory"
         );
-        let senders = crate::contacts::TrustedSenders::load(&crate::contacts::default_path())?;
+        let senders = crate::contacts::TrustedSenders::load(&crate::contacts::default_path()?)?;
         ensure!(
             !senders.is_empty(),
             "Contacts Only mode requires at least one trusted sender (run: ac-dc contacts add <email-or-phone>)"

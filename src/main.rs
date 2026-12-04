@@ -448,26 +448,32 @@ async fn command(cmd: Cmd) -> Result<()> {
             .await?;
         }
         Cmd::Contacts { action } => {
-            let path = contacts::default_path();
-            let mut store = contacts::TrustedSenders::load(&path)?;
+            let path = contacts::default_path()?;
             match action {
                 ContactsAction::Add { identifier } => {
-                    if store.add(&identifier)? {
-                        store.save(&path)?;
+                    let added = contacts::TrustedSenders::mutate_locked(&path, |store| {
+                        let added = store.add(&identifier)?;
+                        Ok((added, added))
+                    })?;
+                    if added {
                         println!("Added trusted sender.");
                     } else {
                         println!("Sender already in trusted list.");
                     }
                 }
                 ContactsAction::Remove { identifier } => {
-                    if store.remove(&identifier)? {
-                        store.save(&path)?;
+                    let removed = contacts::TrustedSenders::mutate_locked(&path, |store| {
+                        let removed = store.remove(&identifier)?;
+                        Ok((removed, removed))
+                    })?;
+                    if removed {
                         println!("Removed trusted sender.");
                     } else {
                         println!("Sender not found in trusted list.");
                     }
                 }
                 ContactsAction::List => {
+                    let store = contacts::TrustedSenders::load(&path)?;
                     for entry in store.list() {
                         println!("{entry}");
                     }

@@ -610,7 +610,9 @@ async fn start_receive(state: Arc<Mutex<State>>, request: Request) -> Reply {
             }
             Err(e) => return err_reply(&s, format!("check Apple identity: {e:#}")),
         }
-        match crate::contacts::TrustedSenders::load(&crate::contacts::default_path()) {
+        match crate::contacts::default_path()
+            .and_then(|p| crate::contacts::TrustedSenders::load(&p))
+        {
             Ok(senders) if !senders.is_empty() => {}
             Ok(_) => {
                 return err_reply(
