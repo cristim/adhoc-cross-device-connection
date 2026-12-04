@@ -589,40 +589,52 @@ async fn start_receive(state: Arc<Mutex<State>>, request: Request) -> Reply {
         .max_disk_percent
         .unwrap_or(airdrop::DEFAULT_MAX_DISK_PERCENT);
     let copy_to_clipboard = request.copy_to_clipboard.unwrap_or(true);
+    let identity = state.lock().await.cfg.identity.clone();
+    // The identity and contacts reads touch the user's home directory, so they
+    // run off the async executor and outside the State lock; a slow disk must
+    // not stall status, stop and cancel. The state rechecks below still run
+    // under the lock before a window is installed.
+    let precheck = tokio::task::spawn_blocking({
+        let identity = identity.clone();
+        move || -> Result<(), String> {
+            airdrop::validate_max_disk_percent(max_disk_percent).map_err(|e| format!("{e:#}"))?;
+            if contacts_only {
+                match airdrop::has_apple_record(&identity) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(
+                            "Contacts Only mode requires validation_record.cms in identity directory"
+                                .into(),
+                        );
+                    }
+                    Err(e) => return Err(format!("check Apple identity: {e:#}")),
+                }
+                match crate::contacts::default_path()
+                    .and_then(|p| crate::contacts::TrustedSenders::load(&p))
+                {
+                    Ok(senders) if !senders.is_empty() => {}
+                    Ok(_) => {
+                        return Err(
+                            "Contacts Only mode requires at least one trusted sender (ac-dc contacts add <email-or-phone>)"
+                                .into(),
+                        );
+                    }
+                    Err(e) => return Err(format!("load trusted contacts: {e:#}")),
+                }
+            }
+            Ok(())
+        }
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("receive precheck failed: {e}")));
     let mut s = state.lock().await;
+    if let Err(message) = precheck {
+        return err_reply(&s, message);
+    }
     let directory = request
         .directory
         .unwrap_or_else(|| s.cfg.default_directory.clone());
-    let identity = s.cfg.identity.clone();
     let name = request.name.unwrap_or_else(|| "Omarchy".into());
-
-    if let Err(e) = airdrop::validate_max_disk_percent(max_disk_percent) {
-        return err_reply(&s, format!("{e:#}"));
-    }
-    if contacts_only {
-        match airdrop::has_apple_record(&identity) {
-            Ok(true) => {}
-            Ok(false) => {
-                return err_reply(
-                    &s,
-                    "Contacts Only mode requires validation_record.cms in identity directory",
-                );
-            }
-            Err(e) => return err_reply(&s, format!("check Apple identity: {e:#}")),
-        }
-        match crate::contacts::default_path()
-            .and_then(|p| crate::contacts::TrustedSenders::load(&p))
-        {
-            Ok(senders) if !senders.is_empty() => {}
-            Ok(_) => {
-                return err_reply(
-                    &s,
-                    "Contacts Only mode requires at least one trusted sender (ac-dc contacts add <email-or-phone>)",
-                );
-            }
-            Err(e) => return err_reply(&s, format!("load trusted contacts: {e:#}")),
-        }
-    }
     if mode != ReceiveMode::Always && !airdrop::RECEIVE_SECONDS.contains(&seconds) {
         return err_reply(&s, airdrop::receive_seconds_error());
     }
@@ -1094,6 +1106,7 @@ async fn start_send(state: Arc<Mutex<State>>, request: Request) -> Reply {
             _ = wait_cancelled(&mut cancel_rx) => return,
             r = wait_for_active_radio(&task_state) => r.unwrap_or(false),
         };
+        let mut send_recorded = false;
         let result: Result<bool> = async {
             let mut owned_radio = if reused_radio {
                 None
@@ -1147,6 +1160,20 @@ async fn start_send(state: Arc<Mutex<State>>, request: Request) -> Reply {
                 }
             };
             let _ = prog_task.await;
+            // Record a completed send before the radio teardown is awaited: a
+            // Cancel that lands during teardown invalidates this run and the
+            // success would otherwise be dropped although the peer got the data.
+            if matches!(send_res, Ok(true)) {
+                let mut st = task_state.lock().await;
+                if st.send_run == my_run {
+                    // Clear active_transfer in the same critical section: a
+                    // publish during the teardown below must never show the
+                    // raised counter next to a still-active transfer.
+                    st.snapshot.last_send_succeeded += 1;
+                    st.snapshot.active_transfer = None;
+                    send_recorded = true;
+                }
+            }
             if let Some(mut handle) = owned_radio.take() {
                 handle.stop().await;
             }
@@ -1164,7 +1191,9 @@ async fn start_send(state: Arc<Mutex<State>>, request: Request) -> Reply {
         st.send_progress_task = None;
         match result {
             Ok(true) => {
-                st.snapshot.last_send_succeeded += 1;
+                if !send_recorded {
+                    st.snapshot.last_send_succeeded += 1;
+                }
             }
             Ok(false) => {}
             Err(e) => {
@@ -1937,6 +1966,94 @@ mod tests {
             active.sent_bytes, 0,
             "stale progress from the cancelled send corrupted the replacement send"
         );
+    }
+
+    struct SlowStopRadio {
+        stop_started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl RadioHandle for SlowStopRadio {
+        fn renew(&mut self) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stop(&mut self) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                self.stop_started.notify_one();
+                self.release.notified().await;
+            })
+        }
+    }
+
+    struct SlowStopOps {
+        stop_started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl ServiceOps for SlowStopOps {
+        fn start_radio(&self, _seconds: u64) -> BoxFuture<'_, Result<Box<dyn RadioHandle>>> {
+            Box::pin(async {
+                Ok(Box::new(SlowStopRadio {
+                    stop_started: self.stop_started.clone(),
+                    release: self.release.clone(),
+                }) as Box<dyn RadioHandle>)
+            })
+        }
+        fn run_airdrop(&self, _cfg: airdrop::Config) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn browse_peers<'a>(
+            &'a self,
+            _iface: &'a str,
+            _identity: &'a Path,
+        ) -> BoxFuture<'a, Result<Vec<airdrop::peers::Peer>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn send_transfer<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+            _identity: &'a Path,
+            _name: &'a str,
+            _files: Vec<PathBuf>,
+            _links: Vec<String>,
+            _progress: watch::Sender<(u64, u64)>,
+        ) -> BoxFuture<'a, Result<String>> {
+            Box::pin(async { Ok(String::new()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_completed_send_survives_a_cancel_during_radio_teardown() {
+        let stop_started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let state = test_state(Arc::new(SlowStopOps {
+            stop_started: stop_started.clone(),
+            release: release.clone(),
+        }));
+
+        let mut req = request("send");
+        req.host = Some("fe80::1%awdl0".into());
+        assert!(start_send(state.clone(), req).await.ok);
+
+        // The transfer has finished and the task is now inside radio teardown.
+        stop_started.notified().await;
+        {
+            // Any snapshot published during teardown must already be consistent:
+            // success counted and the transfer no longer active.
+            let s = state.lock().await;
+            assert_eq!(s.snapshot.last_send_succeeded, 1);
+            assert!(s.snapshot.active_transfer.is_none());
+        }
+        let cancel = tokio::spawn(cancel_send(state.clone()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        release.notify_one();
+        assert!(cancel.await.unwrap().ok);
+
+        let s = state.lock().await;
+        assert_eq!(
+            s.snapshot.last_send_succeeded, 1,
+            "a send that completed before Cancel was reported as not succeeded"
+        );
+        assert!(s.snapshot.active_transfer.is_none());
     }
 
     #[tokio::test]

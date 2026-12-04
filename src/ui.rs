@@ -254,7 +254,10 @@ async fn engine(
                             "stopped" => "Airdrop-compatible stopped".into(),
                             message => message.into(),
                         }));
-                        let _ = events.send(Event::IncomingAllCleared);
+                        // No card clearing here: the daemon's stop already drops
+                        // its pending transfer, and the snapshot subscription
+                        // clears the card. An unconditional clear would also wipe
+                        // a newer approval that arrived before this reply did.
                     }
                     Err(e) => {
                         let _ = events.send(Event::Status(format!(
@@ -1182,6 +1185,78 @@ mod tests {
 
         assert!(saw_transport_error, "expected a daemon-unreachable status");
         assert!(!saw_cleared, "card was cleared despite the ctl failure");
+    }
+
+    #[tokio::test]
+    async fn stop_reply_does_not_clear_a_newer_incoming_card() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut reader = BufReader::new(read);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let req: daemon::Request = serde_json::from_str(line.trim()).unwrap();
+                if req.op == "subscribe" {
+                    let snap = serde_json::to_string(&DaemonSnapshot::default()).unwrap();
+                    let _ = write.write_all(snap.as_bytes()).await;
+                    let _ = write.write_all(b"\n").await;
+                    continue;
+                }
+                let reply = daemon::Reply {
+                    ok: true,
+                    state: "idle".into(),
+                    message: "stopped".into(),
+                    data: None,
+                    snapshot: None,
+                };
+                write
+                    .write_all(serde_json::to_string(&reply).unwrap().as_bytes())
+                    .await
+                    .unwrap();
+                write.write_all(b"\n").await.unwrap();
+                return;
+            }
+        });
+
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events_tx, events_rx) = mpsc::channel();
+        let engine_task = tokio::spawn(engine(actions_rx, events_tx, socket));
+
+        actions_tx.send(Action::Stop).unwrap();
+
+        let mut saw_stopped = false;
+        let mut saw_all_cleared = false;
+        for _ in 0..50 {
+            match events_rx.try_recv() {
+                Ok(Event::Status(s)) if s == "Airdrop-compatible stopped" => saw_stopped = true,
+                Ok(Event::IncomingAllCleared) => saw_all_cleared = true,
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => {
+                    if saw_stopped {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+
+        let _ = actions_tx.send(Action::Quit);
+        let _ = engine_task.await;
+        let _ = server.await;
+
+        assert!(saw_stopped, "expected the stopped status");
+        assert!(
+            !saw_all_cleared,
+            "the Stop reply must leave card clearing to the snapshot subscription"
+        );
     }
 
     #[tokio::test]

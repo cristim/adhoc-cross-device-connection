@@ -116,6 +116,8 @@ pub fn redact_sensitive(line: &str) -> String {
         || lower.contains("key_hex")
         || lower.contains("secret")
         || lower.contains("token")
+        // The receiver prints {"received":<saved path>,...}; file names are private.
+        || lower.contains("\"received\"")
     {
         "[redacted sensitive log line]".to_string()
     } else {
@@ -135,7 +137,8 @@ pub fn set_daemon_debug(enable: bool) -> Result<()> {
             .context("invoke pkexec for ac-dc debug")?;
         ensure!(status.success(), "pkexec exited with {status}");
         if let Some(user_dropin) = user_debug_dropin_file() {
-            write_debug_dropin(&user_dropin, enable)?;
+            write_debug_dropin(&user_dropin, enable)
+                .context("system debug toggled, but writing the user drop-in failed")?;
             let reload = std::process::Command::new("systemctl")
                 .args(["--user", "daemon-reload"])
                 .status()
@@ -145,7 +148,7 @@ pub fn set_daemon_debug(enable: bool) -> Result<()> {
                 "system debug toggled, but systemctl --user daemon-reload exited with {reload}"
             );
             let restart = std::process::Command::new("systemctl")
-                .args(["--user", "restart", "ac-dc-user.service"])
+                .args(["--user", "try-restart", "ac-dc-user.service"])
                 .status()
                 .context("system debug toggled, but restarting ac-dc-user.service failed")?;
             ensure!(
@@ -164,7 +167,7 @@ pub fn set_daemon_debug(enable: bool) -> Result<()> {
         .context("run systemctl daemon-reload")?;
     ensure!(reload.success(), "systemctl daemon-reload failed: {reload}");
     let restart = std::process::Command::new("systemctl")
-        .args(["restart", "ac-dc-daemon.service"])
+        .args(["try-restart", "ac-dc-daemon.service"])
         .status()
         .context("restart ac-dc-daemon.service")?;
     ensure!(restart.success(), "systemctl restart failed: {restart}");
@@ -359,6 +362,12 @@ mod tests {
         );
         assert_eq!(
             redact_sensitive("pasteboard item text=secret"),
+            "[redacted sensitive log line]"
+        );
+        assert_eq!(
+            redact_sensitive(
+                r#"{"received":"Downloads/Adhoc/medical-results.pdf","copied":false}"#
+            ),
             "[redacted sensitive log line]"
         );
         assert_eq!(
