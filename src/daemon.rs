@@ -488,8 +488,13 @@ async fn run_with_ops(socket: PathBuf, ops: Arc<dyn ServiceOps>, cfg: DaemonConf
 /// The run-id checks inside `start_clipboard_sync` still let a `clipboard_stop`
 /// invalidate a lookup that is in flight.
 fn spawn_auto_clipboard(state: Arc<Mutex<State>>) -> tokio::task::JoinHandle<()> {
+    // Admit at the run current now, before the task is scheduled: a
+    // `clipboard_stop` that is handled first bumps the run and must win.
+    // The lock is free here (no handler runs before accept); `None` only
+    // falls back to reading the run inside the task.
+    let admitted_run = state.try_lock().ok().map(|s| s.clipboard_run);
     tokio::spawn(async move {
-        let reply = start_clipboard_sync(state).await;
+        let reply = start_clipboard_sync_with(state, admitted_run, || async {}).await;
         if !reply.ok {
             tracing::debug!(message = %reply.message, "automatic clipboard start skipped");
         }
@@ -1276,12 +1281,18 @@ async fn apply_clipboard_status(
 }
 
 async fn start_clipboard_sync(state: Arc<Mutex<State>>) -> Reply {
-    start_clipboard_sync_with(state, || async {}).await
+    start_clipboard_sync_with(state, None, || async {}).await
 }
 
-/// `between` runs after the credential lookup and before the state lock is
-/// retaken; tests use it to land a Stop in that window.
-async fn start_clipboard_sync_with<F, Fut>(state: Arc<Mutex<State>>, between: F) -> Reply
+/// `admitted_run` is the clipboard run the caller was admitted at; `None` reads
+/// it when the start first takes the lock. `between` runs after the credential
+/// lookup and before the state lock is retaken; tests use it to land a Stop in
+/// that window.
+async fn start_clipboard_sync_with<F, Fut>(
+    state: Arc<Mutex<State>>,
+    admitted_run: Option<u64>,
+    between: F,
+) -> Reply
 where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = ()>,
@@ -1293,7 +1304,7 @@ where
         if s.clipboard_task.as_ref().is_some_and(|t| !t.is_finished()) {
             return ok_reply(&s, "clipboard sync already running", None);
         }
-        s.clipboard_run
+        admitted_run.unwrap_or(s.clipboard_run)
     };
 
     // Path resolution and the existence checks touch the home directory, so
@@ -2146,10 +2157,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_automatic_start_admitted_before_a_stop_does_not_override_it() {
+        let state = test_state(Arc::new(MockOps::new()));
+        // The automatic start is admitted at the current run, then a Stop is
+        // handled before the start task first takes the lock.
+        let admitted = Some(state.lock().await.clipboard_run);
+        stop_clipboard_sync(state.clone()).await;
+        let reply = start_clipboard_sync_with(state.clone(), admitted, || async {}).await;
+        assert!(!reply.ok);
+        assert!(reply.message.contains("changed while starting"));
+        assert!(state.lock().await.clipboard_task.is_none());
+    }
+
+    #[tokio::test]
     async fn a_stop_during_the_clipboard_credential_lookup_prevents_the_start() {
         let state = test_state(Arc::new(MockOps::new()));
         let stopper = state.clone();
-        let reply = start_clipboard_sync_with(state.clone(), move || async move {
+        let reply = start_clipboard_sync_with(state.clone(), None, move || async move {
             stop_clipboard_sync(stopper).await;
         })
         .await;
