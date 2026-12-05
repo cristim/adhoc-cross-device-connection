@@ -378,3 +378,383 @@ async fn serve_client(
                             ok: true,
                             message: "radio renewed".into(),
                             lines: None,
+                        },
+                        Err(e) => RadioReply {
+                            ok: false,
+                            message: format!("{e:#}"),
+                            lines: None,
+                        },
+                    },
+                    Some(_) => RadioReply {
+                        ok: false,
+                        message: "not the radio lease owner".into(),
+                        lines: None,
+                    },
+                    None => RadioReply {
+                        ok: false,
+                        message: "no active radio lease".into(),
+                        lines: None,
+                    },
+                }
+            }
+            "stop" => {
+                release_lease(lease, owned).await;
+                RadioReply {
+                    ok: true,
+                    message: "radio stopped".into(),
+                    lines: None,
+                }
+            }
+            "events" => {
+                let seconds = req.seconds.unwrap_or(8).clamp(1, 30);
+                match backend.run_events(seconds).await {
+                    Ok(lines) => RadioReply {
+                        ok: true,
+                        message: format!("{} event(s)", lines.len()),
+                        lines: Some(lines),
+                    },
+                    Err(e) => RadioReply {
+                        ok: false,
+                        message: format!("{e:#}"),
+                        lines: None,
+                    },
+                }
+            }
+            other => RadioReply {
+                ok: false,
+                message: format!("unknown radio op: {other}"),
+                lines: None,
+            },
+        };
+        write_reply_with_timeout(&mut write, &reply, REPLY_WRITE_TIMEOUT).await?;
+    }
+}
+
+const REPLY_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+async fn write_reply_with_timeout<W: AsyncWriteExt + Unpin>(
+    write: &mut W,
+    reply: &RadioReply,
+    timeout: Duration,
+) -> Result<()> {
+    let mut payload = serde_json::to_vec(reply)?;
+    payload.push(b'\n');
+    tokio::time::timeout(timeout, write.write_all(&payload))
+        .await
+        .context("radio daemon reply write timed out")??;
+    Ok(())
+}
+
+pub struct RemoteRadioClient {
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    write: tokio::net::unix::OwnedWriteHalf,
+}
+
+impl RemoteRadioClient {
+    pub async fn connect_and_start(socket: &Path, seconds: u64) -> Result<Self> {
+        let stream = UnixStream::connect(socket).await.with_context(|| {
+            format!(
+                "connect ac-dc radio daemon at {} (is ac-dc-daemon.service running?)",
+                socket.display()
+            )
+        })?;
+        let (read, write) = stream.into_split();
+        let mut client = Self {
+            reader: BufReader::new(read),
+            write,
+        };
+        let reply = client
+            .send(&RadioRequest {
+                op: "start".into(),
+                seconds: Some(seconds),
+            })
+            .await?;
+        ensure!(reply.ok, "{}", reply.message);
+        Ok(client)
+    }
+
+    async fn send(&mut self, req: &RadioRequest) -> Result<RadioReply> {
+        self.write
+            .write_all(serde_json::to_string(req)?.as_bytes())
+            .await?;
+        self.write.write_all(b"\n").await?;
+        let mut line = String::new();
+        let n = self.reader.read_line(&mut line).await?;
+        ensure!(n > 0, "radio daemon closed connection");
+        serde_json::from_str(&line).context("parse radio daemon reply")
+    }
+
+    pub async fn renew(&mut self) -> Result<()> {
+        let reply = self
+            .send(&RadioRequest {
+                op: "renew".into(),
+                seconds: None,
+            })
+            .await?;
+        ensure!(reply.ok, "{}", reply.message);
+        Ok(())
+    }
+
+    pub async fn stop(&mut self) {
+        let _ = self
+            .send(&RadioRequest {
+                op: "stop".into(),
+                seconds: None,
+            })
+            .await;
+    }
+}
+
+pub async fn fetch_events(socket: &Path, seconds: u64) -> Result<Vec<String>> {
+    let stream = UnixStream::connect(socket).await.with_context(|| {
+        format!(
+            "connect ac-dc radio daemon at {} (is ac-dc-daemon.service running?)",
+            socket.display()
+        )
+    })?;
+    let (read, mut write) = stream.into_split();
+    let req = RadioRequest {
+        op: "events".into(),
+        seconds: Some(seconds),
+    };
+    write
+        .write_all(serde_json::to_string(&req)?.as_bytes())
+        .await?;
+    write.write_all(b"\n").await?;
+    let mut line = String::new();
+    BufReader::new(read).read_line(&mut line).await?;
+    let reply: RadioReply = serde_json::from_str(&line).context("parse radio events reply")?;
+    ensure!(reply.ok, "{}", reply.message);
+    Ok(reply.lines.unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct MockChild {
+        stopped: Arc<AtomicBool>,
+        renewed: Arc<AtomicUsize>,
+        exited: Arc<AtomicBool>,
+    }
+
+    impl RadioChild for MockChild {
+        fn renew(&mut self) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async move {
+                self.renewed.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+        fn stop(&mut self) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                self.stopped.store(true, Ordering::SeqCst);
+            })
+        }
+        fn exited(&mut self) -> bool {
+            self.exited.load(Ordering::SeqCst)
+        }
+    }
+
+    #[derive(Default)]
+    struct MockBackend {
+        stopped: Arc<AtomicBool>,
+        renewed: Arc<AtomicUsize>,
+        exited: Arc<AtomicBool>,
+        spawn_delay: Duration,
+    }
+
+    impl RadioBackend for MockBackend {
+        fn spawn_discoverable(&self, _seconds: u64) -> BoxFuture<'_, Result<Box<dyn RadioChild>>> {
+            let stopped = self.stopped.clone();
+            let renewed = self.renewed.clone();
+            let exited = self.exited.clone();
+            let delay = self.spawn_delay;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                Ok(Box::new(MockChild {
+                    stopped,
+                    renewed,
+                    exited,
+                }) as Box<dyn RadioChild>)
+            })
+        }
+        fn run_events(&self, _seconds: u64) -> BoxFuture<'_, Result<Vec<String>>> {
+            Box::pin(async { Ok(vec!["{\"host\":\"fe80::1\"}".into()]) })
+        }
+    }
+
+    #[tokio::test]
+    async fn lease_renews_runs_concurrent_events_and_stops_on_disconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("radio.sock");
+        let stopped = Arc::new(AtomicBool::new(false));
+        let renewed = Arc::new(AtomicUsize::new(0));
+        let backend = Arc::new(MockBackend {
+            stopped: stopped.clone(),
+            renewed: renewed.clone(),
+            ..Default::default()
+        });
+
+        let srv_sock = socket.clone();
+        let srv = tokio::spawn(async move {
+            let _ = run_with_backend(srv_sock, backend).await;
+        });
+        for _ in 0..50 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut client = RemoteRadioClient::connect_and_start(&socket, 60)
+            .await
+            .unwrap();
+        client.renew().await.unwrap();
+        assert_eq!(renewed.load(Ordering::SeqCst), 1);
+
+        // Concurrent `events` succeeds while `start` lease is held.
+        let ev = fetch_events(&socket, 2).await.unwrap();
+        assert_eq!(ev.len(), 1);
+
+        // Dropping client (EOF) triggers automatic radio teardown.
+        drop(client);
+        for _ in 0..50 {
+            if stopped.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(stopped.load(Ordering::SeqCst));
+        srv.abort();
+    }
+
+    async fn serve(
+        backend: Arc<MockBackend>,
+    ) -> (tempfile::TempDir, PathBuf, tokio::task::JoinHandle<()>) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("radio.sock");
+        let srv_sock = socket.clone();
+        let srv = tokio::spawn(async move {
+            let _ = run_with_backend(srv_sock, backend).await;
+        });
+        for _ in 0..50 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        (dir, socket, srv)
+    }
+
+    async fn wait_for(flag: &AtomicBool) -> bool {
+        for _ in 0..100 {
+            if flag.load(Ordering::SeqCst) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    async fn raw_op(stream: &mut BufReader<UnixStream>, op: &str) -> RadioReply {
+        let req = serde_json::to_string(&RadioRequest {
+            op: op.into(),
+            seconds: None,
+        })
+        .unwrap();
+        stream.get_mut().write_all(req.as_bytes()).await.unwrap();
+        stream.get_mut().write_all(b"\n").await.unwrap();
+        let mut line = String::new();
+        stream.read_line(&mut line).await.unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[tokio::test]
+    async fn lease_released_when_client_closes_during_start() {
+        let backend = Arc::new(MockBackend {
+            spawn_delay: Duration::from_millis(100),
+            ..Default::default()
+        });
+        let stopped = backend.stopped.clone();
+        let (_dir, socket, srv) = serve(backend).await;
+
+        let mut raw = UnixStream::connect(&socket).await.unwrap();
+        raw.write_all(b"{\"op\":\"start\"}\n").await.unwrap();
+        drop(raw);
+
+        assert!(
+            wait_for(&stopped).await,
+            "lease leaked after reply write failed"
+        );
+        RemoteRadioClient::connect_and_start(&socket, 60)
+            .await
+            .unwrap();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn lease_released_on_protocol_error() {
+        let backend = Arc::new(MockBackend::default());
+        let stopped = backend.stopped.clone();
+        let (_dir, socket, srv) = serve(backend).await;
+
+        let mut client = RemoteRadioClient::connect_and_start(&socket, 60)
+            .await
+            .unwrap();
+        client.write.write_all(b"not json\n").await.unwrap();
+
+        assert!(
+            wait_for(&stopped).await,
+            "lease leaked after protocol error"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn exited_child_lease_is_cleared() {
+        let backend = Arc::new(MockBackend::default());
+        let exited = backend.exited.clone();
+        let (_dir, socket, srv) = serve(backend).await;
+
+        let mut owner = RemoteRadioClient::connect_and_start(&socket, 60)
+            .await
+            .unwrap();
+        exited.store(true, Ordering::SeqCst);
+        assert!(
+            owner.renew().await.is_err(),
+            "renew succeeded on a dead child"
+        );
+
+        exited.store(false, Ordering::SeqCst);
+        let mut next = RemoteRadioClient::connect_and_start(&socket, 60)
+            .await
+            .unwrap();
+        next.renew().await.unwrap();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn start_replaces_exited_child_lease_and_old_owner_cannot_release_it() {
+        let backend = Arc::new(MockBackend::default());
+        let exited = backend.exited.clone();
+        let (_dir, socket, srv) = serve(backend).await;
+
+        let stale_owner = RemoteRadioClient::connect_and_start(&socket, 60)
+            .await
+            .unwrap();
+        exited.store(true, Ordering::SeqCst);
+        let mut next = RemoteRadioClient::connect_and_start(&socket, 60)
+            .await
+            .unwrap();
+        exited.store(false, Ordering::SeqCst);
+
+        drop(stale_owner);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        next.renew().await.unwrap();
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn renew_requires_lease_ownership() {
+        let backend = Arc::new(MockBackend::default());
