@@ -758,3 +758,49 @@ mod tests {
     #[tokio::test]
     async fn renew_requires_lease_ownership() {
         let backend = Arc::new(MockBackend::default());
+        let renewed = backend.renewed.clone();
+        let (_dir, socket, srv) = serve(backend).await;
+
+        let _owner = RemoteRadioClient::connect_and_start(&socket, 60)
+            .await
+            .unwrap();
+        let mut other = BufReader::new(UnixStream::connect(&socket).await.unwrap());
+        let reply = raw_op(&mut other, "renew").await;
+        assert!(!reply.ok, "non-owner renew accepted: {}", reply.message);
+        assert_eq!(renewed.load(Ordering::SeqCst), 0);
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_request_frame_is_rejected_and_releases_lease() {
+        let backend = Arc::new(MockBackend::default());
+        let stopped = backend.stopped.clone();
+        let (_dir, socket, srv) = serve(backend).await;
+
+        let mut client = RemoteRadioClient::connect_and_start(&socket, 60)
+            .await
+            .unwrap();
+        let oversized = vec![b'a'; MAX_REQUEST_BYTES + 128];
+        let _ = client.write.write_all(&oversized).await;
+
+        assert!(
+            wait_for(&stopped).await,
+            "lease leaked after oversized request frame"
+        );
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn stalled_reply_write_times_out_instead_of_hanging_forever() {
+        let (mut writer, _stalled_reader) = tokio::io::duplex(64);
+        let reply = RadioReply {
+            ok: true,
+            message: "ok".into(),
+            lines: Some(vec!["x".repeat(4096)]),
+        };
+        let err = write_reply_with_timeout(&mut writer, &reply, Duration::from_millis(50))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("reply write timed out"));
+    }
+}
