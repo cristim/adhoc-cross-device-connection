@@ -748,6 +748,10 @@ pub async fn run(c: Config) -> Result<()> {
             "Contacts Only mode requires validation_record.cms in identity directory"
         );
         let senders = crate::contacts::TrustedSenders::load(&crate::contacts::default_path()?)?;
+        ensure!(
+            !senders.is_empty(),
+            "Contacts Only mode requires at least one trusted sender (run: ac-dc contacts add <email-or-phone>)"
+        );
     }
     let record = bundle.record.map(Arc::new);
     let r = crate::health::radio().await?;
@@ -816,7 +820,7 @@ pub async fn run(c: Config) -> Result<()> {
             _=&mut shutdown=>break,
             Some(())=rx.recv()=>{if c.once{break;}},
             Some(result)=tasks.join_next(),if !tasks.is_empty()=>{if let Ok(Err(e))=result{tracing::info!(error=%format!("{e:#}"),"Airdrop-compatible connection ended");}},
-            result=listener.accept()=>{let (s,_)=result?;if tasks.len()>=4{drop(s);continue;}tasks.spawn(connection(s,acceptor.clone(),c.name.clone(),dest.clone(),c.notify,c.open_destination,tx.clone(),sessions.clone(),c.visibility,record.clone()));}
+            result=listener.accept()=>{let (s,_)=result?;if tasks.len()>=4{drop(s);continue;}tasks.spawn(connection(s,acceptor.clone(),c.name.clone(),dest.clone(),c.notify,c.open_destination,tx.clone(),sessions.clone(),c.visibility,record.clone(),c.max_disk_percent,c.copy_to_clipboard));}
         }
     }
     tasks.abort_all();
@@ -862,6 +866,8 @@ mod tests {
                 Sessions::default(),
                 VisibilityMode::Everyone,
                 None,
+                storage::DEFAULT_MAX_DISK_PERCENT,
+                false,
             )
             .await
         });
@@ -1054,6 +1060,8 @@ mod sender_tests {
                     sessions.clone(),
                     VisibilityMode::Everyone,
                     None,
+                    storage::DEFAULT_MAX_DISK_PERCENT,
+                    false,
                 ));
             }
         });
@@ -1307,6 +1315,8 @@ mod upload_wire_tests {
                     Sessions::default(),
                     VisibilityMode::ContactsOnly,
                     Some(Arc::new(b"srv-cms".to_vec())),
+                    storage::DEFAULT_MAX_DISK_PERCENT,
+                    false,
                 )
                 .await;
             }
@@ -1360,7 +1370,7 @@ mod upload_wire_tests {
             )
             .await
             .unwrap();
-        let resp_plist = plist::Value::from_reader(Cursor::new(resp_bytes)).unwrap();
+        let resp_plist = plist::Value::from_reader(std::io::Cursor::new(resp_bytes)).unwrap();
         assert_eq!(
             resp_plist
                 .as_dictionary()
@@ -1374,5 +1384,318 @@ mod upload_wire_tests {
             .await
             .unwrap();
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn validate_http_url_allows_only_http_and_https_with_host() {
+        assert_eq!(
+            validate_http_url("HTTPS://example.com/path?a=1").unwrap(),
+            "HTTPS://example.com/path?a=1"
+        );
+        assert!(validate_http_url("file:///etc/passwd").is_err());
+        assert!(validate_http_url("smb://host/share").is_err());
+        assert!(validate_http_url("javascript:alert(1)").is_err());
+        assert!(validate_http_url("https:///no-host").is_err());
+        assert!(validate_http_url("https://example.com/bad url").is_err());
+    }
+
+    #[test]
+    fn validate_http_url_rejects_hosts_the_prompt_would_truncate() {
+        let long = format!("https://{}.evil.example/", "a.".repeat(60));
+        assert!(validate_http_url(&long).is_err());
+        let ok = format!("https://{}/", "a".repeat(MAX_LINK_HOST_LEN));
+        assert!(validate_http_url(&ok).is_ok());
+        let too_long = format!("https://{}/", "a".repeat(MAX_LINK_HOST_LEN + 1));
+        assert!(validate_http_url(&too_long).is_err());
+    }
+
+    #[test]
+    fn validate_http_url_rejects_backslash_host_confusion() {
+        for raw in [
+            r"https://evil.example\@bank.example/",
+            r"https://evil.example\bank.example/",
+            r"http://example.com/a\b",
+        ] {
+            assert!(validate_http_url(raw).is_err(), "{raw}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod receive_response_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+    struct Wire {
+        io: tokio::io::BufReader<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+        server: tokio::task::JoinHandle<Result<()>>,
+        _root: tempfile::TempDir,
+    }
+
+    async fn wire(approval: Option<tokio::sync::mpsc::Sender<Incoming>>, percent: u8) -> Wire {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("received");
+        std::fs::create_dir(&dest).unwrap();
+        let identity = root.path().join("identity");
+        let acceptor = tls(&identity).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done, _) = tokio::sync::mpsc::channel(1);
+        let sessions = Sessions {
+            approval,
+            ..Default::default()
+        };
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            connection(
+                stream,
+                acceptor,
+                "Test".into(),
+                dest,
+                false,
+                false,
+                done,
+                sessions,
+                VisibilityMode::Everyone,
+                None,
+                percent,
+                false,
+            )
+            .await
+        });
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(identity_bundle(&identity).unwrap().cert).unwrap();
+        let config = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+            .connect("ac-dc.local".try_into().unwrap(), stream)
+            .await
+            .unwrap();
+        Wire {
+            io: tokio::io::BufReader::new(stream),
+            server,
+            _root: root,
+        }
+    }
+
+    impl Wire {
+        async fn post(&mut self, path: &str, headers: &str, body: &[u8]) -> u16 {
+            let head = format!(
+                "POST {path} HTTP/1.1\r\n{headers}Content-Length: {}\r\n\r\n",
+                body.len()
+            );
+            self.io.get_mut().write_all(head.as_bytes()).await.unwrap();
+            self.io.get_mut().write_all(body).await.unwrap();
+            self.status().await
+        }
+
+        async fn status(&mut self) -> u16 {
+            let mut line = String::new();
+            let n = tokio::time::timeout(Duration::from_secs(5), self.io.read_line(&mut line))
+                .await
+                .expect("receiver did not answer")
+                .unwrap_or(0);
+            if n == 0 {
+                return 0;
+            }
+            let status = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+            let mut size = 0;
+            loop {
+                line.clear();
+                self.io.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(v) = line.strip_prefix("Content-Length: ") {
+                    size = v.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; size];
+            self.io.read_exact(&mut body).await.unwrap();
+            status
+        }
+    }
+
+    fn plist_bytes(value: plist::Value) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        value.to_writer_binary(&mut bytes).unwrap();
+        bytes
+    }
+
+    async fn ask(wire: &mut Wire) {
+        let body = plist_bytes(plist::Value::Dictionary(plist::Dictionary::new()));
+        assert_eq!(wire.post("/Ask", "", &body).await, 200);
+    }
+
+    #[tokio::test]
+    async fn upload_over_the_quota_gets_a_final_413() {
+        let mut wire = wire(None, storage::DEFAULT_MAX_DISK_PERCENT).await;
+        ask(&mut wire).await;
+        let status = wire
+            .post(
+                "/Upload",
+                "Content-Type: application/x-dvzip\r\nTotalBytes: 18446744073709551615\r\n",
+                b"x",
+            )
+            .await;
+        assert_eq!(
+            status, 413,
+            "0 means the connection closed with no response"
+        );
+        wire.server.abort();
+    }
+
+    #[tokio::test]
+    async fn undecodable_upload_gets_a_final_400() {
+        let mut wire = wire(None, storage::DEFAULT_MAX_DISK_PERCENT).await;
+        ask(&mut wire).await;
+        let status = wire
+            .post(
+                "/Upload",
+                "Content-Type: application/x-cpio\r\n",
+                b"not a cpio",
+            )
+            .await;
+        assert_eq!(
+            status, 400,
+            "0 means the connection closed with no response"
+        );
+        assert!(wire.server.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
+    async fn malformed_ask_gets_a_final_400() {
+        let mut wire = wire(None, storage::DEFAULT_MAX_DISK_PERCENT).await;
+        let status = wire.post("/Ask", "", b"not a plist").await;
+        assert_eq!(
+            status, 400,
+            "0 means the connection closed with no response"
+        );
+        wire.server.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_link_is_refused_before_the_user_is_asked() {
+        let (approval, mut prompts) = tokio::sync::mpsc::channel(4);
+        let mut wire = wire(Some(approval), storage::DEFAULT_MAX_DISK_PERCENT).await;
+        let mut ask = plist::Dictionary::new();
+        ask.insert(
+            "Items".into(),
+            plist::Value::Array(vec![
+                format!("https://example.com/{}", "a".repeat(5000)).into()
+            ]),
+        );
+        ask.insert(
+            "TransferType".into(),
+            plist::Value::Array(vec!["links".into()]),
+        );
+        let status = wire
+            .post("/Ask", "", &plist_bytes(plist::Value::Dictionary(ask)))
+            .await;
+        assert_eq!(status, 400);
+        assert!(
+            prompts.try_recv().is_err(),
+            "the user was asked to approve an unusable link"
+        );
+        wire.server.abort();
+    }
+}
+
+#[cfg(test)]
+mod self_signed_retry_tests {
+    use super::*;
+
+    #[test]
+    fn failed_certificate_write_removes_the_new_key_so_a_retry_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let cert = dir.path().join("certificate.pem");
+        let key = dir.path().join("key.pem");
+        std::fs::create_dir(&cert).unwrap();
+        assert!(generate_self_signed(&cert, &key).is_err());
+        assert!(!key.exists(), "half pair left behind");
+        std::fs::remove_dir(&cert).unwrap();
+        generate_self_signed(&cert, &key).unwrap();
+        load_and_verify_pair(&cert, &key).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod link_and_identity_tests {
+    use super::*;
+
+    #[test]
+    fn validate_http_url_survives_multibyte_text_at_the_scheme_boundary() {
+        for raw in ["abcdefgé", "abcdefé", "é", "https:/é/x"] {
+            assert!(validate_http_url(raw).is_err(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn validate_http_url_requires_a_host_after_userinfo_and_port() {
+        for raw in [
+            "https://:443/",
+            "https://@/",
+            "http://user@:80",
+            "https://[]:80/",
+        ] {
+            assert!(validate_http_url(raw).is_err(), "{raw}");
+        }
+        for raw in [
+            "https://user@example.com:8443/p",
+            "http://[::1]:80/",
+            "https://bücher.de/",
+        ] {
+            assert!(validate_http_url(raw).is_ok(), "{raw}");
+        }
+    }
+
+    #[test]
+    fn format_link_preview_strips_userinfo_and_shows_host_first() {
+        let long_user = "a".repeat(300);
+        let url = format!("https://{long_user}:secret@evil.example:8443/path?x=1");
+        let validated = validate_http_url(&url).unwrap();
+        let preview = format_link_preview(&validated);
+        assert!(preview.starts_with("https://evil.example:8443/path?x=1"));
+        assert!(!preview.contains("secret"));
+        assert!(!preview.contains(&long_user));
+    }
+
+    #[test]
+    fn ask_node_budget_accepts_large_sender_file_batch() {
+        let mut files = Vec::with_capacity(900);
+        for i in 0..900 {
+            let mut d = plist::Dictionary::new();
+            d.insert("FileName".into(), format!("f{i}.txt").into());
+            d.insert("FileBomPath".into(), format!("./f{i}.txt").into());
+            d.insert("FileIsDirectory".into(), false.into());
+            d.insert("ConvertMediaFormats".into(), 0.into());
+            d.insert("FileType".into(), "public.plain-text".into());
+            files.push(plist::Value::Dictionary(d));
+        }
+        let mut ask = plist::Dictionary::new();
+        ask.insert("SenderComputerName".into(), "Sender".into());
+        ask.insert("Files".into(), plist::Value::Array(files));
+        let mut bytes = Vec::new();
+        plist::Value::Dictionary(ask)
+            .to_writer_binary(&mut bytes)
+            .unwrap();
+        let decoded = crate::pasteboard_archive::decode_plist_any_bounded_with_nodes(
+            &bytes,
+            2 * 1024 * 1024,
+            ASK_MAX_NODES,
+        )
+        .unwrap();
+        assert_eq!(
+            decoded
+                .as_dictionary()
+                .unwrap()
+                .get("Files")
+                .and_then(plist::Value::as_array)
+                .unwrap()
+                .len(),
+            900
+        );
     }
 }

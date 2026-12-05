@@ -6,6 +6,8 @@ use std::{
     time::Duration,
 };
 const SERVICE: &str = "_companion-link._tcp.local.";
+/// Instance name our own Companion-Link server registers (`companion_server`).
+pub const OWN_INSTANCE: &str = "ac-dc";
 struct Daemon(ServiceDaemon);
 impl Drop for Daemon {
     fn drop(&mut self) {
@@ -61,9 +63,56 @@ fn host_string(a: SocketAddr) -> String {
         _ => a.ip().to_string(),
     }
 }
-pub async fn companion_link_target(host: &str, port: u16) -> Result<(String, u16)> {
+/// Resolve a Companion-Link endpoint. When `port == 0`, resolves via LAN mDNS
+/// first (returning the service fullname so callers can retry the same device
+/// over `awdl0` if the LAN TCP connect fails), then falls back to `awdl0`.
+pub async fn companion_link_target(host: &str, port: u16) -> Result<(String, u16, Option<String>)> {
     if port != 0 {
-        return Ok((host.into(), port));
+        return Ok((host.into(), port, None));
+    }
+    let (host, port, fullname) = resolve_preferred(None, Duration::from_secs(10)).await?;
+    Ok((host, port, Some(fullname)))
+}
+
+const CONNECT_DEADLINE: Duration = Duration::from_secs(10);
+
+async fn within_deadline<T>(
+    attempt: impl std::future::Future<Output = std::io::Result<T>>,
+    deadline: Duration,
+) -> std::io::Result<T> {
+    tokio::time::timeout(deadline, attempt)
+        .await
+        .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))
+}
+
+async fn connect_with_deadline(
+    addr: SocketAddr,
+    deadline: Duration,
+) -> std::io::Result<tokio::net::TcpStream> {
+    within_deadline(tokio::net::TcpStream::connect(addr), deadline).await
+}
+
+/// Connect TCP to a Companion-Link target, retrying the exact same mDNS
+/// instance over `awdl0` if a port-0 LAN connection fails.
+pub async fn connect_tcp_target(host: &str, port: u16) -> Result<tokio::net::TcpStream> {
+    let (resolved_host, resolved_port, fullname) = companion_link_target(host, port).await?;
+    let addr = socket_target(&resolved_host, resolved_port).await?;
+    match connect_with_deadline(addr, CONNECT_DEADLINE).await {
+        Ok(stream) => Ok(stream),
+        Err(lan_err) => {
+            if port == 0
+                && !resolved_host.contains('%')
+                && std::path::Path::new("/sys/class/net/awdl0").exists()
+            {
+                if let Some(name) = fullname.as_deref() {
+                    let (awdl_host, awdl_port, _) = resolve_on(
+                        Some("awdl0"),
+                        Some(name),
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .with_context(|| {
+                        format!("LAN connection failed ({lan_err}) and no AWDL fallback was found")
     }
     resolve("awdl0", None, None, Duration::from_secs(10)).await
 }
