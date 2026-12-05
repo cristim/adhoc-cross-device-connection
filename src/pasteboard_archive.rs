@@ -5,6 +5,7 @@
 //! node-expansion budget, and checked `offset + size` end-exclusive slicing.
 
 use anyhow::{bail, ensure, Context, Result};
+use plist::stream::{BinaryReader, Event, OwnedEvent, Reader};
 use plist::{Dictionary, Uid, Value};
 use std::collections::HashSet;
 use std::io::Cursor;
@@ -14,6 +15,97 @@ use crate::companion_client::{Pasteboard, PasteboardItem};
 const MAX_DEPTH: usize = 32;
 const MAX_NODES: usize = 4096;
 const MAX_ARCHIVE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DECODED_BYTES: usize = 16 * 1024 * 1024;
+
+fn event_kind(event: &OwnedEvent) -> &'static str {
+    match event {
+        Event::StartArray(_) => "array",
+        Event::StartDictionary(_) => "dictionary",
+        Event::EndCollection => "end-collection",
+        Event::Boolean(_) => "boolean",
+        Event::Data(_) => "data",
+        Event::Date(_) => "date",
+        Event::Integer(_) => "integer",
+        Event::Real(_) => "real",
+        Event::String(_) => "string",
+        Event::Uid(_) => "uid",
+        _ => "other",
+    }
+}
+
+/// Builds a [`Value`] tree from one already-consumed stream `event`, pulling
+/// further events (for arrays/dictionaries) from `events`.
+///
+/// `plist` 1.10.1's binary reader revisits shared offset-table objects on each
+/// reference, so an acyclic plist can amplify nodes or bytes far beyond its
+/// wire size. Charging both `node_budget` and `byte_budget` here bounds
+/// allocation before any owned `Value` tree exists.
+fn value_from_event(
+    event: OwnedEvent,
+    events: &mut impl Iterator<Item = Result<OwnedEvent, plist::Error>>,
+    depth: usize,
+    node_budget: &mut usize,
+    byte_budget: &mut usize,
+) -> Result<Value> {
+    *node_budget = node_budget
+        .checked_sub(1)
+        .context("plist node budget exceeded while parsing")?;
+    Ok(match event {
+        Event::StartArray(_) => {
+            ensure!(depth < MAX_DEPTH, "plist nesting exceeds {MAX_DEPTH}");
+            let mut items = Vec::new();
+            loop {
+                let next = events
+                    .next()
+                    .context("plist event stream ended inside an array")??;
+                if matches!(next, Event::EndCollection) {
+                    break;
+                }
+                items.push(value_from_event(
+                    next,
+                    events,
+                    depth + 1,
+                    node_budget,
+                    byte_budget,
+                )?);
+            }
+            Value::Array(items)
+        }
+        Event::StartDictionary(_) => {
+            ensure!(depth < MAX_DEPTH, "plist nesting exceeds {MAX_DEPTH}");
+            let mut dict = Dictionary::new();
+            loop {
+                let key_event = events
+                    .next()
+                    .context("plist event stream ended inside a dictionary")??;
+                let key = match key_event {
+                    Event::EndCollection => break,
+                    Event::String(s) => {
+                        *byte_budget = byte_budget
+                            .checked_sub(s.len())
+                            .context("plist expanded byte budget exceeded while parsing")?;
+                        s.into_owned()
+                    }
+                    other => bail!("non-string plist dictionary key: {}", event_kind(&other)),
+                };
+                let value_event = events
+                    .next()
+                    .context("plist dictionary key missing its value")??;
+                ensure!(
+                    !matches!(value_event, Event::EndCollection),
+                    "plist dictionary key missing its value"
+                );
+                let value =
+                    value_from_event(value_event, events, depth + 1, node_budget, byte_budget)?;
+                dict.insert(key, value);
+            }
+            Value::Dictionary(dict)
+        }
+        Event::Boolean(b) => Value::Boolean(b),
+        Event::Data(d) => {
+            *byte_budget = byte_budget
+                .checked_sub(d.len())
+                .context("plist expanded byte budget exceeded while parsing")?;
 
 const ALLOWED_CLASSES: &[&str] = &[
     "UASharedPasteboardInfoWrapper",
