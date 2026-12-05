@@ -735,6 +735,50 @@ async fn command(cmd: Cmd) -> Result<()> {
             let first_attempt = match pull_ident.as_ref() {
                 Some(ident) => {
                     tracing::info!(%host, port, "connecting companion-link with Pair-Verify");
+                    companion_client::connect(&host, port, ident.clone()).await
+                }
+                None => {
+                    tracing::warn!(
+                        %host,
+                        port,
+                        "connecting companion-link with Transient Pair-Setup (fixedPIN=\"public\"): encrypted but peer identity is NOT authenticated"
+                    );
+                    companion_client::connect_transient(&host, port, "public").await
+                }
+            };
+            let mut session = match first_attempt {
+                Ok(s) => s,
+                Err(lan_err)
+                    if !host.contains('%')
+                        && std::path::Path::new("/sys/class/net/awdl0").exists()
+                        && fullname.is_some() =>
+                {
+                    let (awdl_host, awdl_port, _) = discover::resolve_on(
+                        Some("awdl0"),
+                        fullname.as_deref(),
+                        std::time::Duration::from_secs(5),
+                    )
+                    .await
+                    .map_err(|_| lan_err)?;
+                    match pull_ident.as_ref() {
+                        Some(ident) => {
+                            companion_client::connect(&awdl_host, awdl_port, ident.clone()).await?
+                        }
+                        None => {
+                            companion_client::connect_transient(&awdl_host, awdl_port, "public")
+                                .await?
+                        }
+                    }
+                }
+                Err(e) => return Err(e),
+            };
+            if pull_ident.is_some() {
+                tracing::info!(peer = ?session.peer_label(), "Pair-Verify authenticated");
+            } else {
+                tracing::warn!(
+                    "Transient Pair-Setup connected (encrypted without peer identity authentication)"
+                );
+            }
             let peer = session
                 .system_info_exchange(&companion_client::SystemInfo {
                     name: "ac-dc (Linux)".into(),
@@ -746,17 +790,100 @@ async fn command(cmd: Cmd) -> Result<()> {
             print_pasteboard(&peer, &board);
             land_on_clipboard(&board);
         }
+        Cmd::Pair {
+            host,
+            port,
+            out,
+            pin_file,
+            pairing_id,
+        } => {
+            let target_host = validate_explicit_endpoint(host.as_deref(), port)?;
+            let out = match out {
+                Some(p) => p,
+                None => keystore::default_rpidentity_path()?,
+            };
+            let pairing_id = pairing_id.or_else(|| {
+                let kp =
+                    keystore::resolve_path(None, keystore::default_keys_path, "keys.json").ok()?;
+                keystore::KeyStore::load(&kp)
+                    .ok()
+                    .and_then(|s| s.ids_device_id)
+            });
+            if pairing_id.is_none() {
+                tracing::warn!(
+                    "no --pairing-id supplied and keys.json has no ids_device_id; \
+                     Mac sharingd may reject clipboard pulls with -6708 unless the UUID is in IDSService.devices"
+                );
+            }
+            if pin_file.is_none() {
+                tracing::warn!(
+                    "pairing without --pin-file uses fixedPIN=\"public\" (trust on first use: the peer key is not authenticated, so pair only on a trusted LAN and pass --pin-file otherwise)"
+                );
+            }
+            let stream = discover::connect_tcp_target(&target_host, port).await?;
+            stream.set_nodelay(true).ok();
+            let paired =
+                pair_setup::run_pair_setup(stream, pairing_id.as_deref(), || async move {
+                    if let Some(pf) = pin_file {
+                        tracing::info!(path = %pf.display(), "PairSetup M2 received; waiting for PIN file");
+                        let deadline =
+                            tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+                        loop {
+                            if let Ok(text) = tokio::fs::read_to_string(&pf).await {
+                                let t = text.trim().to_string();
+                                if !t.is_empty() {
+                                    return Ok(t);
+                                }
+                            }
+                            if tokio::time::Instant::now() >= deadline {
+                                anyhow::bail!("timed out waiting for PIN file {}", pf.display());
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        }
+                    } else {
+                        Ok("public".to_string())
+                    }
+                })
+                .await?;
+            pair_setup::write_identity_json(&out, &paired)?;
+            use sha2::Digest;
+            let fp = hex::encode(&sha2::Sha256::digest(paired.peer_edpk.to_bytes())[..8]);
+            println!(
+                "Paired with '{}' (pairing_id={}, peer_key_sha256_prefix={fp}) and saved {}",
+                paired.label,
+                paired.pairing_id,
+                out.display()
+            );
+            if let Ok(default_rp) = keystore::default_rpidentity_path() {
+                if same_resolved_path(&out, &default_rp) {
+                    println!(
+                        "{}",
+                        request_clipboard_start(daemon::default_socket()).await
+                    );
+                }
+            }
+        }
         Cmd::Auto {
             keys,
             identity,
             instance,
+            host,
+            port,
             loopback,
             notify,
         } => {
+            let keys = keystore::resolve_path(keys, keystore::default_keys_path, "keys.json")?;
+            let identity = keystore::resolve_path(
+                identity,
+                keystore::default_rpidentity_path,
+                "rpidentity.json",
+            )?;
             orchestrate::run(orchestrate::AutoConfig {
                 keys,
                 identity_path: identity,
                 instance,
+                host,
+                port,
                 loopback,
                 notify,
             })
@@ -764,6 +891,79 @@ async fn command(cmd: Cmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn validate_explicit_endpoint(host: Option<&str>, port: u16) -> Result<String> {
+    match host {
+        Some(h) => {
+            anyhow::ensure!(port != 0, "--port must be non-zero when --host is given");
+            Ok(h.to_string())
+        }
+        None => Ok("127.0.0.1".to_string()),
+    }
+}
+
+fn same_resolved_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => a == b,
+    }
+}
+
+/// The Pair-Verify identity for `pull`. Priority: explicit `--identity`, then
+/// explicit legacy `--keys`, then default `rpidentity.json` (if present), then
+/// default `keys.json` (if present). Never downgrades to public-PIN Transient
+/// Pair-Setup; callers must pass `--transient` explicitly.
+fn load_pull_identity(
+    explicit_identity: Option<PathBuf>,
+    explicit_keys: Option<PathBuf>,
+    default_rpidentity: Option<PathBuf>,
+    default_keys: Option<PathBuf>,
+) -> Result<companion::PairingIdentity> {
+    let path = if let Some(p) = explicit_identity {
+        p
+    } else if let Some(p) = explicit_keys {
+        p
+    } else if let Some(p) = default_rpidentity.filter(|p| p.exists()) {
+        p
+    } else if let Some(p) = default_keys.filter(|p| p.exists()) {
+        p
+    } else {
+        anyhow::bail!(
+            "no RPIdentity found; run `ac-dc pair` or pass --transient to connect without authenticating the peer"
+        );
+    };
+    companion::PairingIdentity::load(&path)
+        .map_err(|e| e.context(format!("load RPIdentity {}", path.display())))
+}
+
+/// Say how to finish pairing when the keys were already written but pairing failed.
+fn keys_saved_context<T>(
+    result: Result<T>,
+    keys: &std::path::Path,
+    pairing_id: Option<&str>,
+) -> Result<T> {
+    use anyhow::Context;
+    result.with_context(|| match pairing_id {
+        Some(id) => format!(
+            "keys saved to {}; retry with `ac-dc pair --pairing-id {id}`",
+            keys.display()
+        ),
+        None => format!("keys saved to {}; retry with `ac-dc pair`", keys.display()),
+    })
+}
+
+/// Tell the running daemon that credentials now exist: it checks them only
+/// when asked, so without this clipboard sync stays `unpaired` until restart.
+/// An unreachable daemon is not an error; it picks the keys up on its next start.
+async fn request_clipboard_start(socket: PathBuf) -> String {
+    match daemon::ctl(socket, daemon::request("clipboard_start")).await {
+        Ok(reply) if reply.ok => format!("clipboard sync: {}", reply.message),
+        Ok(reply) => format!("clipboard sync not started: {}", reply.message),
+        Err(e) => {
+            format!("clipboard sync not started ({e:#}); the daemon starts it on its next launch")
+        }
+    }
 }
 
 /// Put a successfully fetched pasteboard on the Wayland clipboard via
@@ -809,3 +1009,183 @@ async fn shutdown() {
         .expect("SIGTERM handler");
     tokio::select! { _ = tokio::signal::ctrl_c() => {}, _ = term.recv() => {} }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    fn parse(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("ac-dc").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn cli_definition_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn same_resolved_path_sees_through_links_and_dot_segments() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("keys.json");
+        std::fs::write(&real, b"{}").unwrap();
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let dotted = dir.path().join("./sub/../keys.json");
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        assert!(same_resolved_path(&real, &link));
+        assert!(same_resolved_path(&real, &dotted));
+        let other = dir.path().join("other.json");
+        std::fs::write(&other, b"{}").unwrap();
+        assert!(!same_resolved_path(&real, &other));
+        // Neither path exists: only literal equality counts.
+        let ghost = dir.path().join("ghost.json");
+        assert!(same_resolved_path(&ghost, &ghost));
+        assert!(!same_resolved_path(&ghost, &dir.path().join("ghost2.json")));
+    }
+
+    #[test]
+    fn host_without_port_is_rejected() {
+        assert!(parse(&["pull", "--host", "mac.local"]).is_err());
+        assert!(parse(&["pair", "--host", "mac.local"]).is_err());
+        assert!(parse(&["pull", "--host", "mac.local", "--port", "49152"]).is_ok());
+        assert!(parse(&["pair", "--host", "mac.local", "--port", "49152"]).is_ok());
+        assert!(parse(&["pull"]).is_ok());
+        assert!(parse(&["pair"]).is_ok());
+    }
+
+    #[test]
+    fn auto_endpoint_override_needs_both_host_and_port() {
+        assert!(parse(&["auto", "--port", "1234"]).is_err());
+        assert!(parse(&["auto", "--host", "mac.local"]).is_err());
+        assert!(parse(&["auto", "--host", "mac.local", "--port", "1234"]).is_ok());
+        assert!(parse(&["auto"]).is_ok());
+    }
+
+    #[test]
+    fn receive_key_auto_pair_can_be_turned_off() {
+        let auto_pair = |args: &[&str]| match parse(args).unwrap().cmd {
+            Cmd::ReceiveKey { auto_pair, .. } => auto_pair,
+            _ => unreachable!(),
+        };
+        assert!(auto_pair(&["receive-key"]));
+        assert!(!auto_pair(&["receive-key", "--auto-pair=false"]));
+    }
+
+    #[test]
+    fn explicit_host_rejects_port_zero() {
+        assert!(validate_explicit_endpoint(Some("mac-b.local"), 0).is_err());
+        assert_eq!(
+            validate_explicit_endpoint(Some("mac-b.local"), 49152).unwrap(),
+            "mac-b.local"
+        );
+        assert_eq!(validate_explicit_endpoint(None, 0).unwrap(), "127.0.0.1");
+    }
+
+    const IDENTITY: &str = r#"{"ed_sk":"0101010101010101010101010101010101010101010101010101010101010101","peers":[]}"#;
+    const IDENTITY_B: &str = r#"{"ed_sk":"0202020202020202020202020202020202020202020202020202020202020202","peers":[]}"#;
+
+    #[test]
+    fn explicit_unreadable_identity_never_downgrades_to_transient() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.json");
+        let err = load_pull_identity(
+            Some(missing.clone()),
+            None,
+            Some(dir.path().join("rpidentity.json")),
+            Some(dir.path().join("keys.json")),
+        )
+        .map(|_| ())
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("missing.json"));
+
+        let bad = dir.path().join("bad.json");
+        std::fs::write(&bad, "not json").unwrap();
+        assert!(load_pull_identity(
+            Some(bad),
+            None,
+            Some(dir.path().join("rp")),
+            Some(dir.path().join("k"))
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn corrupt_default_identity_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let rp = dir.path().join("rpidentity.json");
+        std::fs::write(&rp, "not json").unwrap();
+        assert!(
+            load_pull_identity(None, None, Some(rp), Some(dir.path().join("keys.json"))).is_err()
+        );
+    }
+
+    #[test]
+    fn missing_identity_errors_and_explicit_keys_outranks_default_rpidentity() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = dir.path().join("keys.json");
+        let rp = dir.path().join("rpidentity.json");
+        // Neither file exists -> error (no silent fallback to public-PIN transient mode).
+        let err = load_pull_identity(None, None, Some(rp.clone()), Some(keys.clone()))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("--transient"));
+
+        // Default rpidentity exists -> used when neither --identity nor --keys is given.
+        std::fs::write(&rp, IDENTITY).unwrap();
+        let default_loaded =
+            load_pull_identity(None, None, Some(rp.clone()), Some(keys.clone())).unwrap();
+        assert_eq!(default_loaded.signing.to_bytes(), [1u8; 32]);
+
+        // Explicit --keys takes precedence over default rpidentity.json.
+        let mac_b = dir.path().join("mac-b.json");
+        std::fs::write(&mac_b, IDENTITY_B).unwrap();
+        let explicit_keys =
+            load_pull_identity(None, Some(mac_b), Some(rp.clone()), Some(keys.clone())).unwrap();
+        assert_eq!(explicit_keys.signing.to_bytes(), [2u8; 32]);
+
+        // Explicit --identity takes precedence over everything.
+        let explicit_ident =
+            load_pull_identity(Some(rp), None, Some(dir.path().join("x")), Some(keys)).unwrap();
+        assert_eq!(explicit_ident.signing.to_bytes(), [1u8; 32]);
+    }
+
+    #[test]
+    fn failed_auto_pair_says_how_to_finish() {
+        let failed: Result<()> = Err(anyhow::anyhow!("companion-link discovery timed out"));
+        let err = keys_saved_context(
+            failed,
+            std::path::Path::new("/k/keys.json"),
+            Some("11111111-2222-3333-4444-555555555555"),
+        )
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("/k/keys.json")
+                && text.contains("ac-dc pair --pairing-id 11111111-2222-3333-4444-555555555555")
+        );
+        assert!(text.contains("discovery timed out"));
+    }
+
+    #[tokio::test]
+    async fn pairing_tells_the_running_daemon_to_start_clipboard_sync() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut line = String::new();
+            BufReader::new(read).read_line(&mut line).await.unwrap();
+            let reply = r#"{"ok":true,"state":"idle","message":"clipboard sync started"}"#;
+            write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+            line
+        });
+        let said = request_clipboard_start(socket).await;
+        let request: serde_json::Value = serde_json::from_str(&server.await.unwrap()).unwrap();
+        assert_eq!(request["op"], "clipboard_start");
+        assert_eq!(said, "clipboard sync: clipboard sync started");
