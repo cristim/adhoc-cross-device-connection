@@ -378,3 +378,203 @@ where
     let m4 = read_pd_tlv(&mut stream, 4)
         .await
         .context("reading PairSetup M4")?;
+    let m2_proof = m4.get(tlv::PROOF).context("M4 missing server proof")?;
+    ensure!(m2_proof == srp.exp_m2, "PairSetup M4 server proof mismatch");
+
+    // M5: exchange Ed25519 long-term identity.
+    let enc_key = hkdf_sha512(
+        &srp.session_key,
+        b"Pair-Setup-Encrypt-Salt",
+        b"Pair-Setup-Encrypt-Info",
+        32,
+    );
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&enc_key));
+
+    let dev_x = hkdf_sha512(
+        &srp.session_key,
+        b"Pair-Setup-Controller-Sign-Salt",
+        b"Pair-Setup-Controller-Sign-Info",
+        32,
+    );
+    let our_sk = SigningKey::generate(&mut rand::rngs::OsRng);
+    let our_pk = our_sk.verifying_key().to_bytes();
+    let pairing_id = client_pairing_id
+        .map(ToString::to_string)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let mut dev_info = Vec::with_capacity(32 + pairing_id.len() + 32);
+    dev_info.extend_from_slice(&dev_x);
+    dev_info.extend_from_slice(pairing_id.as_bytes());
+    dev_info.extend_from_slice(&our_pk);
+    let sig = our_sk.sign(&dev_info);
+
+    let mut sub_tlv = Tlv8::new();
+    sub_tlv
+        .push(tlv::IDENTIFIER, pairing_id.as_bytes().to_vec())
+        .push(tlv::PUBLIC_KEY, our_pk.to_vec())
+        .push(tlv::SIGNATURE, sig.to_bytes().to_vec());
+    let sealed = cipher
+        .encrypt(&ps_nonce(b"PS-Msg05"), sub_tlv.encode().as_slice())
+        .map_err(|_| anyhow::anyhow!("PS-Msg05 encrypt failed"))?;
+
+    let mut m5 = Tlv8::new();
+    m5.push_u8(tlv::STATE, 5).push(tlv::ENCRYPTED_DATA, sealed);
+    write_raw_packet(
+        &mut stream,
+        PTYPE_PAIR_SETUP_NEXT,
+        &wrap_pd(&m5, None, None),
+    )
+    .await
+    .context("sending PairSetup M5")?;
+
+    // M6: decrypt & verify peer's Ed25519 identity.
+    let m6 = read_pd_tlv(&mut stream, 6)
+        .await
+        .context("reading PairSetup M6")?;
+    let enc_m6 = m6
+        .get(tlv::ENCRYPTED_DATA)
+        .context("M6 missing encrypted data")?;
+    let dec_m6 = cipher
+        .decrypt(&ps_nonce(b"PS-Msg06"), enc_m6)
+        .map_err(|_| anyhow::anyhow!("PS-Msg06 decrypt failed"))?;
+    let inner = Tlv8::decode(&dec_m6);
+    let acc_id = inner
+        .get(tlv::IDENTIFIER)
+        .context("M6 missing peer identifier")?;
+    let acc_pk_bytes: [u8; 32] = inner
+        .get(tlv::PUBLIC_KEY)
+        .context("M6 missing peer public key")?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("M6 peer public key not 32 bytes"))?;
+    let acc_sig_bytes = inner
+        .get(tlv::SIGNATURE)
+        .context("M6 missing peer signature")?;
+    let acc_pk = VerifyingKey::from_bytes(&acc_pk_bytes)?;
+    let acc_sig = Signature::from_slice(acc_sig_bytes)?;
+
+    let acc_x = hkdf_sha512(
+        &srp.session_key,
+        b"Pair-Setup-Accessory-Sign-Salt",
+        b"Pair-Setup-Accessory-Sign-Info",
+        32,
+    );
+    let mut acc_info = Vec::with_capacity(32 + acc_id.len() + 32);
+    acc_info.extend_from_slice(&acc_x);
+    acc_info.extend_from_slice(acc_id);
+    acc_info.extend_from_slice(&acc_pk_bytes);
+    acc_pk
+        .verify(&acc_info, &acc_sig)
+        .context("M6 peer signature verification failed")?;
+
+    let label = String::from_utf8_lossy(acc_id).into_owned();
+    Ok(PairedPeer {
+        pairing_id,
+        label,
+        peer_edpk: acc_pk,
+        our_sk,
+    })
+}
+
+/// Write a `PairingIdentity`-compatible JSON file with mode 0600.
+pub fn write_identity_json(path: &Path, paired: &PairedPeer) -> Result<()> {
+    let doc = serde_json::json!({
+        "pairing_id": paired.pairing_id,
+        "ed_sk": hex::encode(paired.our_sk.to_bytes()),
+        "dirk": "00000000000000000000000000000000",
+        "peers": [{
+            "label": paired.label,
+            "edpk": hex::encode(paired.peer_edpk.to_bytes()),
+        }]
+    });
+    let mut body = serde_json::to_string_pretty(&doc)?;
+    body.push('\n');
+    crate::keystore::write_private_atomic(path, body.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn srp_client_output_lengths_smoke() {
+        let m2_tlv = Tlv8::decode(
+            &hex::decode(concat!(
+                "060102021016df3288f1bfd849c21c01a6e3df9c6903ffa0ed51b87fb9d6ba28b06c183fed0e77",
+                "c45caaf815d22087533ac89d52353858cf6a2bb59bc240082d1635e00417413424153d47e58a7c",
+                "ac593f36a9fd023ac0a7b6610c45a033924dbce3baf3be36a420372f6d9f3ef79f7d0daeb265e8",
+                "e1b706f9c3fd1e5d87648d801f27390e688ad9eab8f78d6ddbcda9fcdc4281707433a5eb6361b2",
+                "463e131e5baa1e060c8c54f5beed6d38a8e6a66b70bfe60bd4e6f2d2c4705a085f6b8ee86d7621",
+                "75ee318d792370ed66a0d930be74f8bdbd7d1d9a1bfd491b313c4af9cfeeb3fed490394b921861",
+                "6468a823e4f82b9978201e3cb13a7a846f36e74b751d5fea630a0d08c2d762c0157f81dcdff893",
+                "d871f78cc70381a757bdad8fc8d9dcb7f04240715ce837afc6d9106e1f27e3f4305c783902e08b",
+                "fb350870f2643fcd49d5ec9548189ef35f2fa80575ef1d58c8e655bf7bc5c152301c06aef93fbf",
+                "1f6ecf144e3e2e14cbb0cac5e2a7b2fcf519359c79ec00eaaedd4fc22e8153118546375a8fb594",
+                "17a5562e2ea3835a29598238571abeeb261438"
+            ))
+            .unwrap(),
+        );
+        let salt = m2_tlv.get(tlv::SALT).unwrap();
+        let b_bytes = m2_tlv.get(tlv::PUBLIC_KEY).unwrap();
+        assert_eq!(salt.len(), 16);
+        assert_eq!(b_bytes.len(), 384);
+
+        let a_rand = [0x42u8; 32];
+        let srp = compute_srp_client(salt, b_bytes, &a_rand, "public").unwrap();
+        assert_eq!(srp.a_bytes.len(), 384);
+        assert_eq!(srp.session_key.len(), 64);
+        assert_eq!(srp.m1_proof.len(), 64);
+        assert_eq!(srp.exp_m2.len(), 64);
+    }
+
+    fn sample_peer() -> PairedPeer {
+        PairedPeer {
+            pairing_id: "id".into(),
+            label: "Mac".into(),
+            peer_edpk: SigningKey::from_bytes(&[0x22; 32]).verifying_key(),
+            our_sk: SigningKey::from_bytes(&[0x11; 32]),
+        }
+    }
+
+    #[test]
+    fn write_identity_json_tightens_existing_file_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rpidentity.json");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_identity_json(&path, &sample_peer()).unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("ed_sk"));
+    }
+
+    #[test]
+    fn write_identity_json_failure_keeps_old_identity() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rpidentity.json");
+        std::fs::write(&path, "old identity").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let result = write_identity_json(&path, &sample_peer());
+
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old identity");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_pair_setup_times_out_when_peer_never_answers() {
+        let (mut client, _silent_peer) = tokio::io::duplex(64 * 1024);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            run_transient_pair_setup(&mut client, "public"),
+        )
+        .await
+        .expect("pair setup must bound its own reads");
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("timed out"), "{err}");
+    }
+}
