@@ -5,14 +5,19 @@ mod airdrop;
 mod clipboard_out;
 mod companion;
 mod companion_client;
+mod companion_server;
+mod contacts;
 mod daemon;
 mod discover;
 mod gcm;
 mod health;
+mod ipc;
 mod keystore;
 mod opack;
 mod orchestrate;
+mod pair_setup;
 mod pasteboard_archive;
+mod radio_daemon;
 mod scan;
 mod tlv8;
 mod transfer;
@@ -23,6 +28,16 @@ mod ui_widgets;
 use anyhow::Result;
 use clap::{ArgAction, Parser, Subcommand};
 use std::path::PathBuf;
+
+#[derive(Debug, Subcommand)]
+enum ContactsAction {
+    /// Add a trusted Apple ID email or phone number.
+    Add { identifier: String },
+    /// Remove a trusted Apple ID email or phone number.
+    Remove { identifier: String },
+    /// List configured trusted senders.
+    List,
+}
 
 #[derive(Parser)]
 #[command(name = "ac-dc", version, about)]
@@ -36,8 +51,13 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Cmd {
-    /// Run the privileged local Airdrop-compatible protocol service.
+    /// Run the user-scoped Airdrop-compatible protocol service.
     Daemon {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Run the root-only AWDL radio broker (`/run/ac-dc/radio.sock`).
+    RadioDaemon {
         #[arg(long)]
         socket: Option<PathBuf>,
     },
@@ -48,22 +68,32 @@ enum Cmd {
         host: Option<String>,
         #[arg(long)]
         port: Option<u16>,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         name: Option<String>,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         directory: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         file: Vec<PathBuf>,
-        #[arg(long)]
+        #[arg(long, allow_hyphen_values = true)]
         link: Vec<String>,
         #[arg(long)]
         seconds: Option<u64>,
         #[arg(long)]
         ble_wake: Option<bool>,
         #[arg(long)]
+        mode: Option<String>,
+        #[arg(long)]
         once: bool,
         #[arg(long)]
         contacts_only: bool,
+        #[arg(long, default_value_t = 30)]
+        max_disk_percent: u8,
+        #[arg(long)]
+        copy_clipboard: Option<bool>,
+        /// Binds an `approve`/`reject` decision to the transfer id the
+        /// caller is currently displaying.
+        #[arg(long)]
+        id: Option<u64>,
     },
     /// Open the native Airdrop-compatible send/receive window.
     Ui,
@@ -90,9 +120,9 @@ enum Cmd {
     },
     /// Scan for and decrypt Handoff / Universal Clipboard BLE adverts.
     Scan {
-        /// Path to the key file exported from macOS (see macos/export-keys.sh).
-        #[arg(short, long, default_value = "keys.json")]
-        keys: PathBuf,
+        /// Path to the key file exported from macOS (defaults to ~/.local/share/ac-dc/keys.json).
+        #[arg(short, long)]
+        keys: Option<PathBuf>,
     },
     /// Capture raw Handoff adverts as hex (no keys needed), to grab a packet
     /// for validating the decrypt against your own devices.
@@ -114,6 +144,20 @@ enum Cmd {
         keys: Option<PathBuf>,
         #[arg(long)]
         identity: Option<PathBuf>,
+    },
+    /// Collect a diagnostic report or toggle persistent daemon debug logging.
+    Debug {
+        #[arg(long)]
+        json: bool,
+        #[arg(long, conflicts_with = "disable")]
+        enable: bool,
+        #[arg(long, conflicts_with = "enable")]
+        disable: bool,
+    },
+    /// Manage trusted Apple IDs / phone numbers for Contacts Only mode.
+    Contacts {
+        #[command(subcommand)]
+        action: ContactsAction,
     },
     /// Report observed AWDL state; link readiness is not proof of transport.
     Status {
@@ -156,9 +200,15 @@ enum Cmd {
         /// Advertise a Bluetooth wake hint during receiving.
         #[arg(long)]
         ble_wake: bool,
-        /// Require Apple Contacts Only validation_record.cms (401 without SenderRecordData).
+        /// Require Apple Contacts Only SenderRecordData.
         #[arg(long)]
         contacts_only: bool,
+        /// Maximum transfer size as percentage of free disk space (1..=90).
+        #[arg(long, default_value_t = 30)]
+        max_disk_percent: u8,
+        /// Copy received text, images, links, or saved paths to Wayland clipboard.
+        #[arg(long)]
+        copy_clipboard: Option<bool>,
     },
     /// Receive an exported `keys.json` from a Mac over Bluetooth LE.
     ///
@@ -167,61 +217,82 @@ enum Cmd {
     /// code (SAS) that you must compare before confirming. keys.json is written
     /// (mode 0600) only after you confirm the codes matched.
     ReceiveKey {
-        /// Where to write the received key file.
-        #[arg(short, long, default_value = "keys.json")]
-        out: PathBuf,
+        /// Where to write the received key file (defaults to ~/.local/share/ac-dc/keys.json).
+        /// Its parent directory must be writable so the file can be written and renamed atomically.
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Also auto-pair over Companion-Link LAN mDNS if `ids_device_id` is included.
+        #[arg(long, default_value_t = true, action = ArgAction::Set)]
+        auto_pair: bool,
     },
     /// Decrypt a single advertisement supplied as a hex string (offline test).
     Decrypt {
         #[arg(short, long)]
-        keys: PathBuf,
+        keys: Option<PathBuf>,
         /// Manufacturer data hex, e.g. "0c0e082a0099dead...".
         #[arg(short, long)]
         data: String,
     },
     /// Milestone 2: pull Universal Clipboard content over companion-link.
-    ///
-    /// Runs the transport-independent client: TCP connect, Pair-Verify M1-M4,
-    /// then the system-info and pasteboard-fetch exchanges. Until AWDL is up
-    /// (see docs/architecture.md) this will fail at `connect` against a real
-    /// device — that is expected. Use `--loopback` to exercise the full flow
-    /// against an in-process mock peer with no network.
     Pull {
-        /// Peer address. Normally supplied later by `discover` over awdl0.
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
-        /// Peer companion-link TCP port.
+        /// Peer address; needs a non-zero --port. Normally auto-discovered via mDNS.
+        #[arg(long, requires = "port")]
+        host: Option<String>,
+        /// Peer companion-link TCP port (0 = auto-discover via LAN/AWDL mDNS).
         #[arg(long, default_value_t = 0)]
         port: u16,
-        /// BLE keystore path (kept for CLI parity; used as the identity source
-        /// if --identity is not given). See macos/export-keys.sh.
-        #[arg(short, long, default_value = "keys.json")]
-        keys: PathBuf,
-        /// RPIdentity keys (Ed25519 signing key + known peers) for Pair-Verify.
-        /// See macos/RPIDENTITY.md for the exporter and expected schema.
+        /// BLE keystore path (fallback if --identity is not given).
+        #[arg(short, long)]
+        keys: Option<PathBuf>,
+        /// RPIdentity keys (saved by `ac-dc pair`, defaults to ~/.local/share/ac-dc/rpidentity.json).
         #[arg(long)]
         identity: Option<PathBuf>,
         /// Run against an in-process loopback mock peer (no network, no keys).
         #[arg(long)]
         loopback: bool,
+        /// Use Transient Pair-Setup M1..M4 (`Flags=0x10`, `fixedPIN="public"`),
+        /// encrypting the connection without authenticating the peer's identity.
+        #[arg(long)]
+        transient: bool,
         /// Fresh JSONL from awdlctl events, used if mDNS resolution fails.
         #[arg(long, requires = "peer_mac")]
         events: Option<PathBuf>,
         #[arg(long)]
         peer_mac: Option<String>,
     },
+    /// Pair with a companion-link peer via PairSetup (`_auTy=8 SessionPaired`, `pin="public"`)
+    /// and save `rpidentity.json`.
+    Pair {
+        /// Peer address; needs a non-zero --port. Normally auto-discovered via mDNS.
+        #[arg(long, requires = "port")]
+        host: Option<String>,
+        /// Peer companion-link TCP port (0 = auto-discover via LAN/AWDL mDNS).
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        pin_file: Option<PathBuf>,
+        /// Client pairing UUID / IDS device UUID (defaults to `ids_device_id` from keys.json if present).
+        #[arg(long)]
+        pairing_id: Option<String>,
+    },
     /// Watch real BLE copy events and pull from the matching companion-link peer.
     Auto {
-        #[arg(long, default_value = "keys.json")]
-        keys: PathBuf,
-        /// Explicit mDNS instance; otherwise match the triggering BLE address to rpBA.
+        #[arg(long)]
+        keys: Option<PathBuf>,
+        /// Explicit mDNS instance; otherwise the first non-self companion-link service.
         #[arg(long)]
         instance: Option<String>,
+        #[arg(long, requires = "port")]
+        host: Option<String>,
+        #[arg(long, requires = "host")]
+        port: Option<u16>,
         #[arg(long)]
         notify: bool,
-        /// RPIdentity keys for Pair-Verify (real flow only).
-        #[arg(long, default_value = "keys.json")]
-        identity: PathBuf,
+        /// RPIdentity keys for Pair-Verify (defaults to ~/.local/share/ac-dc/rpidentity.json).
+        #[arg(long)]
+        identity: Option<PathBuf>,
         /// Drive the wiring against the in-process loopback mock (no AWDL).
         #[arg(long)]
         loopback: bool,
@@ -260,6 +331,10 @@ async fn command(cmd: Cmd) -> Result<()> {
         Cmd::Daemon { socket } => {
             daemon::run(socket.unwrap_or_else(daemon::default_socket)).await?
         }
+        Cmd::RadioDaemon { socket } => {
+            radio_daemon::run(socket.unwrap_or_else(|| PathBuf::from(radio_daemon::DEFAULT_SOCKET)))
+                .await?
+        }
         Cmd::Ctl {
             op,
             host,
@@ -270,27 +345,47 @@ async fn command(cmd: Cmd) -> Result<()> {
             link,
             seconds,
             ble_wake,
+            mode,
             once,
             contacts_only,
+            max_disk_percent,
+            copy_clipboard,
+            id,
         } => {
-            let reply = daemon::ctl(
-                daemon::default_socket(),
-                daemon::Request {
-                    op,
-                    host,
-                    port,
-                    name,
-                    directory,
-                    files: file,
-                    links: link,
-                    seconds,
-                    ble_wake,
-                    once: once.then_some(true),
-                    contacts_only: contacts_only.then_some(true),
-                },
-            )
-            .await?;
-            println!("{}", serde_json::to_string(&reply)?);
+            if op == "subscribe" {
+                daemon::ctl_subscribe(daemon::default_socket()).await?;
+            } else {
+                let parsed_mode = match mode.as_deref() {
+                    Some("timed") => Some(ipc::ReceiveMode::Timed),
+                    Some("once") => Some(ipc::ReceiveMode::Once),
+                    Some("always") => Some(ipc::ReceiveMode::Always),
+                    Some(other) => anyhow::bail!("unknown receive mode: {other}"),
+                    None => None,
+                };
+                let reply = daemon::ctl(
+                    daemon::default_socket(),
+                    daemon::Request {
+                        op,
+                        host,
+                        port,
+                        name,
+                        directory,
+                        files: file,
+                        links: link,
+                        seconds,
+                        ble_wake,
+                        mode: parsed_mode,
+                        once: once.then_some(true),
+                        contacts_only: contacts_only.then_some(true),
+                        max_disk_percent: Some(max_disk_percent),
+                        copy_to_clipboard: copy_clipboard,
+                        clipboard: None,
+                        id,
+                    },
+                )
+                .await?;
+                println!("{}", serde_json::to_string(&reply)?);
+            }
         }
         Cmd::Peers {
             iface,
@@ -329,15 +424,12 @@ async fn command(cmd: Cmd) -> Result<()> {
             notify,
             ble_wake,
             contacts_only,
+            max_disk_percent,
+            copy_clipboard,
         } => {
             airdrop::run(airdrop::Config {
                 radio_managed: false,
                 ble_wake,
-                visibility: if contacts_only {
-                    airdrop::VisibilityMode::ContactsOnly
-                } else {
-                    airdrop::VisibilityMode::Everyone
-                },
                 approval: None,
                 iface,
                 directory,
@@ -348,8 +440,48 @@ async fn command(cmd: Cmd) -> Result<()> {
                 once,
                 notify,
                 open_destination: true,
+                visibility: if contacts_only {
+                    airdrop::VisibilityMode::ContactsOnly
+                } else {
+                    airdrop::VisibilityMode::Everyone
+                },
+                max_disk_percent,
+                copy_to_clipboard: copy_clipboard.unwrap_or(true),
             })
             .await?;
+        }
+        Cmd::Contacts { action } => {
+            let path = contacts::default_path()?;
+            match action {
+                ContactsAction::Add { identifier } => {
+                    let added = contacts::TrustedSenders::mutate_locked(&path, |store| {
+                        let added = store.add(&identifier)?;
+                        Ok((added, added))
+                    })?;
+                    if added {
+                        println!("Added trusted sender.");
+                    } else {
+                        println!("Sender already in trusted list.");
+                    }
+                }
+                ContactsAction::Remove { identifier } => {
+                    let removed = contacts::TrustedSenders::mutate_locked(&path, |store| {
+                        let removed = store.remove(&identifier)?;
+                        Ok((removed, removed))
+                    })?;
+                    if removed {
+                        println!("Removed trusted sender.");
+                    } else {
+                        println!("Sender not found in trusted list.");
+                    }
+                }
+                ContactsAction::List => {
+                    let store = contacts::TrustedSenders::load(&path)?;
+                    for entry in store.list() {
+                        println!("{entry}");
+                    }
+                }
+            }
         }
         Cmd::Doctor {
             json,
@@ -365,6 +497,26 @@ async fn command(cmd: Cmd) -> Result<()> {
                     serde_json::to_string_pretty(&report)?
                 }
             );
+        }
+        Cmd::Debug {
+            json,
+            enable,
+            disable,
+        } => {
+            if enable || disable {
+                health::set_daemon_debug(enable)?;
+                println!(
+                    "{}",
+                    if enable {
+                        "Debug logging enabled for ac-dc-daemon.service."
+                    } else {
+                        "Debug logging disabled for ac-dc-daemon.service."
+                    }
+                );
+            } else {
+                let report = health::debug_report(&daemon::default_socket()).await;
+                print!("{}", health::format_debug_report(&report, json)?);
+            }
         }
         Cmd::Status { json } => {
             let report = health::radio().await?;
@@ -391,6 +543,7 @@ async fn command(cmd: Cmd) -> Result<()> {
             advertise::broadcast(data, seconds, interval_ms).await?;
         }
         Cmd::Scan { keys } => {
+            let keys = keystore::resolve_path(keys, keystore::default_keys_path, "keys.json")?;
             let store = keystore::KeyStore::load(&keys)?;
             if store.is_empty() {
                 tracing::warn!("no keys loaded; adverts will be detected but not decrypted");
@@ -416,13 +569,70 @@ async fn command(cmd: Cmd) -> Result<()> {
                 _ = shutdown() => tracing::info!("stopping"),
             }
         }
-        Cmd::ReceiveKey { out } => {
+        Cmd::ReceiveKey { out, auto_pair } => {
+            let out = match out {
+                Some(p) => p,
+                None => keystore::default_keys_path()?,
+            };
+            // Resolve the daemon credential paths before the BLE transfer, so a
+            // missing HOME fails now and not after the key was already received.
+            let auto_pair_paths = if auto_pair {
+                Some((
+                    keystore::default_rpidentity_path()?,
+                    keystore::default_keys_path()?,
+                ))
+            } else {
+                None
+            };
             tokio::select! {
                 r = transfer_ble::receive_key(&out) => r?,
-                _ = shutdown() => tracing::info!("stopping"),
+                _ = shutdown() => {
+                    tracing::info!("stopping");
+                    return Ok(());
+                }
+            }
+            if let Some((rp_out, daemon_keys)) = auto_pair_paths {
+                if let Ok(store) = keystore::KeyStore::load(&out) {
+                    if let Some(ids_id) = store.ids_device_id {
+                        println!("Auto-pairing over Companion-Link using IDS device {ids_id}...");
+                        let paired = async {
+                            let stream = discover::connect_tcp_target("127.0.0.1", 0).await?;
+                            stream.set_nodelay(true).ok();
+                            pair_setup::run_pair_setup(stream, Some(&ids_id), || async {
+                                Ok("public".to_string())
+                            })
+                            .await
+                        }
+                        .await;
+                        let paired = keys_saved_context(paired, &out, Some(&ids_id))?;
+                        pair_setup::write_identity_json(&rp_out, &paired)?;
+                        println!(
+                            "Paired with '{}' and saved {}",
+                            paired.label,
+                            rp_out.display()
+                        );
+                        if same_resolved_path(&out, &daemon_keys) {
+                            println!(
+                                "{}",
+                                request_clipboard_start(daemon::default_socket()).await
+                            );
+                        } else {
+                            println!(
+                                "Keys saved to {} (daemon reads {}); move or symlink them there, then run `ac-dc ctl clipboard_start`.",
+                                out.display(),
+                                daemon_keys.display()
+                            );
+                        }
+                    } else {
+                        println!(
+                            "Next step: run `ac-dc pair --pairing-id <Mac-or-iPhone-IDS-UUID>`"
+                        );
+                    }
+                }
             }
         }
         Cmd::Decrypt { keys, data } => {
+            let keys = keystore::resolve_path(keys, keystore::default_keys_path, "keys.json")?;
             let store = keystore::KeyStore::load(&keys)?;
             let bytes = hex::decode(data.trim())?;
             let ble = advert::HandoffBle::parse(&bytes)
@@ -460,6 +670,7 @@ async fn command(cmd: Cmd) -> Result<()> {
             keys,
             identity,
             loopback,
+            transient,
             events,
             peer_mac,
         } => {
@@ -471,10 +682,10 @@ async fn command(cmd: Cmd) -> Result<()> {
                 return Ok(());
             }
 
-            // Once awdl0 is up, `companion_link_target` resolves
-            // `_companion-link._tcp` scoped to it (a non-zero --port is still a
-            // manual override). See src/discover.rs and docs/architecture.md §4.
-            let (host, port) = match discover::companion_link_target(&host, port).await {
+            let target_host = validate_explicit_endpoint(host.as_deref(), port)?;
+            let (host, port, fullname) = match discover::companion_link_target(&target_host, port)
+                .await
+            {
                 Ok(target) => target,
                 Err(e) => {
                     if let Some(path) = events {
@@ -482,25 +693,48 @@ async fn command(cmd: Cmd) -> Result<()> {
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)?
                             .as_millis() as u64;
-                        discover::from_events(
+                        let (h, p) = discover::from_events(
                             &path,
                             peer_mac.as_deref().unwrap_or(""),
                             "awdl0",
                             now,
-                        )?
+                        )?;
+                        (h, p, None)
                     } else {
                         return Err(e);
                     }
                 }
             };
 
-            // Pair-Verify uses a separate RPIdentity export, not the BLE key schema.
-            let identity_path = identity.unwrap_or(keys);
-            let ident = companion::PairingIdentity::load(&identity_path)?;
-
-            tracing::info!(%host, port, "connecting companion-link (expected to fail without AWDL)");
-            let mut session = companion_client::connect(&host, port, ident).await?;
-            tracing::info!(peer = ?session.peer_label(), "Pair-Verify authenticated");
+            let pull_ident = if transient {
+                None
+            } else {
+                let (default_rp, default_keys) = if identity.is_none() && keys.is_none() {
+                    (
+                        Some(keystore::resolve_path(
+                            None,
+                            keystore::default_rpidentity_path,
+                            "rpidentity.json",
+                        )?),
+                        Some(keystore::resolve_path(
+                            None,
+                            keystore::default_keys_path,
+                            "keys.json",
+                        )?),
+                    )
+                } else {
+                    (None, None)
+                };
+                Some(load_pull_identity(
+                    identity,
+                    keys,
+                    default_rp,
+                    default_keys,
+                )?)
+            };
+            let first_attempt = match pull_ident.as_ref() {
+                Some(ident) => {
+                    tracing::info!(%host, port, "connecting companion-link with Pair-Verify");
             let peer = session
                 .system_info_exchange(&companion_client::SystemInfo {
                     name: "ac-dc (Linux)".into(),
