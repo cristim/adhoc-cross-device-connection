@@ -388,3 +388,124 @@ not a bug in `ac-dc` itself.
 Result of the combined test (port 43007 + dIRK-derived privacy address +
 correct key + Nearby Info TLV, the most complete attempt this session):
 confirmed negative. The Mac-side session checked rapportd/sharingd logs
+directly for the exact window of our 2026-11-22T01:24:55Z advert and found
+zero lines mentioning <this-host>'s IP at all -- no connection attempt, no
+Pair-Verify, nothing. So the port fix, while independently real and worth
+keeping (every prior attempt really was unreachable), was not by itself
+the remaining gate either; combined with everything else fixed, the Mac
+still shows no sign of reacting to our BLE advert at the radio/bluetoothd
+level. Our own side cannot see the actual on-air rotating address our
+advert uses (BlueZ only exposes the adapter's permanent public identity
+address via D-Bus, not the live RPA), so cross-referencing by address from
+our side isn't possible; content-based grep (the TLV hex, company id
+0x004c) was offered instead as of the next test
+(2026-11-22T01:27:17.748939Z, tlv_hex
+<tlv-hex, 24 bytes: 16B handoff + 8B borrowed nearby-info>), result not yet known.
+
+Separately: a parallel Claude session appended a 7th key to this
+machine's `keys.json` (the previously-missing iPhone Continuity key,
+exported from the Mac's own keychain), backed up the original as
+`keys.json.bak-20261122`. Confirmed intact. This retracts the earlier
+"iPhone key not in the exported keychain" note above -- the Nov 19 export
+just missed that one item. Not yet picked up by the currently-running
+daemon (keys load once at startup); irrelevant to the Mac-direction work
+in this file either way.
+
+Major finding, from the Mac-side session's unmasked `rapportd`/`sharingd`
+logs: the Mac DID receive our BLE advert 30 times (`AdvD <<borrowed-nearby-info-tag>>`
+matches our Nearby Info TLV's own bytes exactly) and separately, our
+`_companion-link._tcp` service, but rejected both for the same underlying
+reason -- `bluetoothd`/`sharingd`: "Unable to decrypt activity level with
+authTag yes identity no"; `rapportd`: "Ignoring device with no
+DeviceAuthTag" (our TXT record had no `rpAD` field). Browsing this LAN's
+own mDNS directly (`avahi-browse -r _companion-link._tcp`) captured the
+real Mac's own TXT record for comparison: `rpAD=<mac-rpad>` alongside
+`rpBA=<mac-rpba>`, plus two fields we've never published,
+`rpHA=<mac-rpha>` and `rpHI=<mac-rphi>` -- all 6 bytes/12 hex chars,
+no colons, confirming the field format even without the real derivation.
+
+Implemented and tested `rpAD` (test-only, clearly flagged as a guess, per
+this file's own earlier `docs/clipboard-research.md` §4 warning: "Do not
+guess SipHash input packing, truncation or key conversion; capture a known
+pair and add a vector" -- no such real pair is available since we lack
+the Mac's own dIRK, so this is explicitly an unvalidated guess, not a
+confirmed fix): `rpAD = SipHasher::new_with_key(&our_dirk).hash(&rpBA
+bytes)`, truncated to 6 bytes to match the real-device field width.
+Verified via local `avahi-browse` (no Mac interaction needed) that it
+publishes correctly: `rpAD=<our-rpad>`. Whether it is *correct* --
+whether this specific SipHash variant/key/truncation matches what rapportd
+expects -- is unconfirmed; the Mac-side session has not yet reported
+whether "Ignoring device with no DeviceAuthTag" stops appearing for us.
+
+Stronger evidence for the Apple-ID-roster hypothesis, now mechanistically
+specific rather than speculative: a parallel Claude session compared
+Pair-Verify completion logs for the iPhone (a genuine same-account device)
+against ours, both as TCP clients dialing the Mac's companion-link server.
+iPhone: `"PairVerifyVerify success: SameAccountDevice ... Type
+SameAccountDevice, IDS, AccountAltDSID ..."`. Us: `"PairVerifyVerify
+success: SessionPaired ... Type SessionPaired"`, no `AccountAltDSID` --
+our signature verifies (the crypto is correct), but the Mac classifies us
+into a lesser trust tier entirely, and this is the likely root gate for
+both the BLE "identity no" and Bonjour "no DeviceAuthTag" rejections, not
+just a side effect of them. Checked what we actually present in Pair-
+Verify M3 (`src/companion.rs::PairVerifyClient::process_m2`): an optional
+`IDENTITY_ID` TLV holding `identity.pairing_id` (ours: a UUID we generated
+locally ourselves, per `macos/RPIDENTITY.md`'s "approach (b)" --
+self-minted, never issued by Apple) plus our Ed25519 signature. Nothing in
+what we send claims or proves "same-account" status beyond presenting a
+self-chosen UUID; if the Mac's classification requires that identifier to
+resolve against a real IDS/account-linked registration (server-side
+Apple infrastructure, not just a locally-synced public key), a
+self-invented UUID can never satisfy it, independent of how correct our
+crypto, TXT fields, or BLE advert shape are. Not fixable locally if so;
+not yet proven either way, but now a specific, checkable claim rather than
+a vague one.
+
+**Operational note, important**: every time this daemon runs and scans
+for real adverts, it automatically attempts a Mac->Linux pull whenever it
+sees a genuine Mac clipboard-available advert -- this is not something
+triggered per-test, it happens passively and continuously. The Mac-side
+session reported this churns the iPhone's own active connection to the
+Mac ("Replacing stale connection with new: <iPhone device id>...", the
+iPhone reconnecting ~120ms later every time). Stopped the daemon for this
+reason once this was reported; going forward, only run it for the minimum
+time needed per test rather than leaving it running continuously, to
+avoid disrupting the user's iPhone connectivity while this investigation
+continues.
+
+Latest retest (2026-11-24, after a session restart following a host-wide
+`systemd-oomd` kill; daemon and all fixes above unchanged), run via a
+real Mac reachable over Remote Control, owner approving each step:
+
+- `dns-sd -B _companion-link._tcp local.` lists an `ac-dc` instance: our
+  mDNS service is still discoverable.
+- A 60s `rapportd` debug capture during a live advert shows **zero**
+  lines mentioning our service, a skip, a reject, an identity/IRK, or an
+  error -- an improvement over the earlier "Ignoring device with no
+  DeviceAuthTag" rejection (rpAD is no longer triggering that specific
+  complaint), but still not an acceptance; rapportd is simply silent
+  about us now.
+- A 60s `sharingd` debug capture shows real Handoff/Nearby activity,
+  including one `"NearbyInfo received activity level ... after
+  decryption"` line (the success path for resolving an advertiser's
+  identity before decrypting, see the dIRK/rpAD discussion above) for
+  one of 4 devices in a rescan timer -- the first time either success or
+  the explicit "identity no" rejection has appeared in any capture for
+  this investigation; previously we got neither line at all, meaning we
+  were filtered earlier than an unknown device. Whether the resolved
+  device is actually this Linux host could not be determined from the
+  log (no correlating identifier the Mac session could read out).
+  Separately confirmed: the advert logged at that same timestamp was
+  sharingd announcing the Mac's own outgoing clipboard, not a reaction
+  to ours.
+- Definitive test: Cmd+V on the Mac did paste `test123`, but from the
+  owner's iPhone's own Universal Clipboard content, not from this
+  host's advert. Confirms the Mac's Universal Clipboard stack is
+  healthy in general; does not show our advert being delivered.
+
+Net result: still a confirmed negative for Linux -> Mac delivery, but
+with one new, unexplained positive-adjacent signal (the NearbyInfo
+decrypt success among 4 devices) that didn't appear in any earlier
+capture. Worth a follow-up capture that can correlate which of those 4
+devices resolved, if the Mac-side tooling can do so without printing a
+raw address.
