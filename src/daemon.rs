@@ -2466,7 +2466,6 @@ mod tests {
             ctl_timeout("peers"),
             work
         );
-        );
         assert_eq!(ctl_timeout("status"), CTL_TIMEOUT);
         assert_eq!(ctl_timeout("receive"), CTL_TIMEOUT);
     }
@@ -2493,5 +2492,24 @@ mod tests {
             "unexpected error: {error:#}"
         );
         mute.abort();
+    }
+
+    #[tokio::test]
+    async fn stop_waits_for_radio_teardown_before_replying() {
+        let ops = Arc::new(MockOps::new());
+        let state = test_state(ops.clone());
+
+        let mut req = request("receive");
+        req.mode = Some(ReceiveMode::Always);
+        assert!(start_receive(state.clone(), req).await.ok);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!ops.radio_stopped.load(Ordering::SeqCst));
+
+        let reply = stop(state.clone()).await;
+        assert!(reply.ok);
+        assert!(
+            ops.radio_stopped.load(Ordering::SeqCst),
+            "stop replied before radio.stop() completed"
+        );
     }
 }
