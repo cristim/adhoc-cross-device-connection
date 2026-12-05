@@ -19,7 +19,7 @@
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::gcm;
 
@@ -31,6 +31,8 @@ pub struct HandoffKey {
 
 #[derive(Debug, Deserialize)]
 struct JsonKeyFile {
+    #[serde(default)]
+    ids_device_id: Option<String>,
     keys: Vec<JsonKey>,
 }
 
@@ -51,9 +53,56 @@ struct PlistKeyItem {
 }
 
 pub struct KeyStore {
+    pub ids_device_id: Option<String>,
     pub keys: Vec<HandoffKey>,
 }
 
+fn data_dir_from_env(
+    xdg_data_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf> {
+    if let Some(dir) = xdg_data_home.map(Path::new).filter(|p| p.is_absolute()) {
+        return Ok(dir.join("ac-dc"));
+    }
+    if let Some(home) = home.map(Path::new).filter(|p| p.is_absolute()) {
+        return Ok(home.join(".local/share/ac-dc"));
+    }
+    anyhow::bail!(
+        "cannot determine per-user data directory: neither XDG_DATA_HOME nor HOME is set to an absolute path; pass an explicit credential path"
+    );
+}
+
+pub fn default_data_dir() -> Result<PathBuf> {
+    data_dir_from_env(
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+/// Replace `path` with `data` at mode 0600, keeping the old file until the new
+/// one is fully written: the temp file is 0600 from creation, then renamed over.
+/// A symlink at `path` is replaced by the regular file, not followed.
+pub fn write_private_atomic(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("create temp file in {}", parent.display()))?;
+    tmp.write_all(data)
+        .with_context(|| format!("write {}", path.display()))?;
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("sync {}", path.display()))?;
+    tmp.persist(path)
+        .map_err(|e| e.error)
+        .with_context(|| format!("replace {}", path.display()))?;
+    Ok(())
+}
+
+pub fn default_keys_path() -> Result<PathBuf> {
 impl KeyStore {
     pub fn load(path: &Path) -> Result<Self> {
         let bytes =

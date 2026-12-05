@@ -22,12 +22,46 @@ use crate::keystore::{HandoffKey, KeyStore};
 /// Per-device dedupe state: last (counter, activity_hash) seen for each key id.
 /// Keying on the device *key* (not the BLE address) collapses both Apple's
 /// address rotation and the constant re-broadcasts into one line per real copy.
-type SeenMap = Arc<Mutex<HashMap<String, (u16, [u8; 7])>>>;
+type SeenMap = Arc<Mutex<HashMap<String, CopySig>>>;
+
+type CopySig = (u16, [u8; 7]);
+
+/// Atomically check and reserve `sig` for `key_id`, returning `None` if already
+/// seen or `Some(previous)` so a failed queue send can roll back via [`rollback_seen`].
+fn reserve_seen(
+    seen: &mut HashMap<String, CopySig>,
+    key_id: &str,
+    sig: CopySig,
+) -> Option<Option<CopySig>> {
+    if seen.get(key_id) == Some(&sig) {
+        return None;
+    }
+    Some(seen.insert(key_id.to_string(), sig))
+}
+
+/// Restore `prev` only if `sig` is still the active entry, so a newer copy
+/// recorded concurrently is never clobbered.
+fn rollback_seen(
+    seen: &mut HashMap<String, CopySig>,
+    key_id: &str,
+    sig: CopySig,
+    prev: Option<CopySig>,
+) {
+    if seen.get(key_id) == Some(&sig) {
+        match prev {
+            Some(old) => {
+                seen.insert(key_id.to_string(), old);
+            }
+            None => {
+                seen.remove(key_id);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct CopyEvent {
     pub device: String,
-    pub address: String,
     pub key_id: String,
     pub activity: String,
     pub raw_adv: Vec<u8>,
@@ -92,8 +126,12 @@ impl Scanner {
     async fn discover_loop(&self) -> Result<()> {
         let discover = self.adapter.discover_devices().await?;
         pin_mut!(discover);
+        // Track per-device followers in a JoinSet so aborting or dropping
+        // `discover_loop` (e.g. on `clipboard_stop`) cancels all followers.
+        let mut followers = tokio::task::JoinSet::new();
 
         while let Some(evt) = discover.next().await {
+            while followers.try_join_next().is_some() {}
             let AdapterEvent::DeviceAdded(addr) = evt else {
                 continue;
             };
@@ -111,7 +149,7 @@ impl Scanner {
             // One lightweight follower per device so several phones/Macs can
             // announce concurrently.
             let worker = self.worker();
-            tokio::spawn(async move {
+            followers.spawn(async move {
                 pin_mut!(events);
                 while let Some(ev) = events.next().await {
                     if let DeviceEvent::PropertyChanged(DeviceProperty::ManufacturerData(md)) = ev {
@@ -151,7 +189,7 @@ impl Worker {
         let Some(ble) = HandoffBle::parse(data) else {
             return;
         };
-        tracing::debug!(%addr, status = ble.status, ctr = ?ble.counter_iv, "handoff advert");
+        tracing::debug!(%addr, status = ble.status, ctr = ?ble.counter_iv, raw_len = data.len(), raw_hex = %hex::encode(data), "handoff advert");
 
         if self.capture {
             self.capture_line(addr, data, &ble);
@@ -218,15 +256,13 @@ impl Worker {
         }
 
         let counter = u16::from_le_bytes(ble.counter_iv);
-        // Collapse address rotation + re-broadcasts: one line per (device, copy).
-        {
-            let sig = (counter, p.activity_hash);
-            let mut seen = self.seen.lock().await;
-            if seen.get(key_id) == Some(&sig) {
-                return;
-            }
-            seen.insert(key_id.to_string(), sig);
-        }
+        let sig = (counter, p.activity_hash);
+        // Reserve the signature under the lock before awaiting `device_label`
+        // so concurrent followers for the same key cannot emit duplicate events;
+        // restore the previous signature if delivery fails.
+        let Some(prev) = reserve_seen(&mut *self.seen.lock().await, key_id, sig) else {
+            return;
+        };
 
         let who = self.device_label(addr).await;
         let activity = p.activity_label();
@@ -252,7 +288,6 @@ impl Worker {
                 .unwrap_or(0);
             if let Err(e) = events.try_send(CopyEvent {
                 device: who.clone(),
-                address: addr.to_string(),
                 key_id: key_id.into(),
                 activity: activity.to_string(),
                 raw_adv,
@@ -261,6 +296,7 @@ impl Worker {
                 timestamp_ms,
             }) {
                 tracing::warn!(error = %e, "copy event queue full or closed");
+                rollback_seen(&mut *self.seen.lock().await, key_id, sig, prev);
             }
         } else {
             println!("📋  {who} copied — {activity}   [device key {key_id}]");
@@ -284,5 +320,34 @@ impl Worker {
             }
         }
         addr.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropped_event_is_retried_and_rollback_preserves_newer_signatures() {
+        let mut seen = HashMap::new();
+        let sig1 = (7u16, [1u8; 7]);
+        let sig2 = (8u16, [2u8; 7]);
+
+        let prev = reserve_seen(&mut seen, "k", sig1).expect("first copy reserved");
+        assert!(
+            reserve_seen(&mut seen, "k", sig1).is_none(),
+            "concurrent duplicate must be suppressed while in flight"
+        );
+        rollback_seen(&mut seen, "k", sig1, prev);
+        assert!(
+            seen.is_empty(),
+            "a dropped event must not remain marked seen"
+        );
+
+        let prev1 = reserve_seen(&mut seen, "k", sig1).expect("retried copy reserved");
+        let _prev2 = reserve_seen(&mut seen, "k", sig2).expect("newer copy reserved");
+        // Late rollback of sig1 must not clobber sig2.
+        rollback_seen(&mut seen, "k", sig1, prev1);
+        assert_eq!(seen.get("k"), Some(&sig2));
     }
 }
