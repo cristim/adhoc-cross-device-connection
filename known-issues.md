@@ -36,6 +36,19 @@ the user manager provides `HOME`, so the fallback is not reached in the
 shipped setup; running it as root uses a fixed identity path. Fix by
 returning a `Result` from both and failing the receive request.
 
+## `receive-key` pairs with the public PIN after the key transfer
+
+`ac-dc pair` now takes the PairSetup PIN from a terminal prompt or
+`--pin-file`, and the public PIN only with `--public-pin`. The automatic
+pairing that `receive-key` runs after the BLE key transfer (`src/main.rs`,
+`Cmd::ReceiveKey`) still sends the public PIN, because it has no terminal
+and no peer to ask. The peer key it stores is therefore not authenticated:
+another device on the LAN that answers the Companion-Link connection first
+can substitute its own key. A fix needs the PIN to be carried into that flow (if a Mac
+displays one), or a confirmation of the peer key fingerprint (the
+`peer_key_sha256_prefix` that `pair` prints) by the user before the identity
+file is written.
+
 ## Linux -> Mac Universal Clipboard: the Mac never acts on our BLE advert
 
 `src/companion_server.rs`'s `run_clipboard_broadcaster` broadcasts a real

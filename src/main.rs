@@ -260,8 +260,9 @@ enum Cmd {
         #[arg(long)]
         peer_mac: Option<String>,
     },
-    /// Pair with a companion-link peer via PairSetup (`_auTy=8 SessionPaired`, `pin="public"`)
-    /// and save `rpidentity.json`.
+    /// Pair with a companion-link peer via PairSetup (`_auTy=8 SessionPaired`) and save
+    /// `rpidentity.json`. The PIN is typed at a prompt, read from --pin-file, or the
+    /// unauthenticated public PIN with --public-pin.
     Pair {
         /// Peer address; needs a non-zero --port. Normally auto-discovered via mDNS.
         #[arg(long, requires = "port")]
@@ -271,8 +272,13 @@ enum Cmd {
         port: u16,
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Read the PairSetup PIN from this file once the peer has answered M2. Without
+        /// this and without --public-pin, the PIN is typed at a terminal prompt.
         #[arg(long)]
         pin_file: Option<PathBuf>,
+        /// Use the unauthenticated public PIN (trust on first use) instead of asking for one.
+        #[arg(long, conflicts_with = "pin_file")]
+        public_pin: bool,
         /// Client pairing UUID / IDS device UUID (defaults to `ids_device_id` from keys.json if present).
         #[arg(long)]
         pairing_id: Option<String>,
@@ -795,8 +801,13 @@ async fn command(cmd: Cmd) -> Result<()> {
             port,
             out,
             pin_file,
+            public_pin,
             pairing_id,
         } => {
+            use std::io::IsTerminal;
+            // The prompt goes to stderr and the answer comes from stdin, so both must be a terminal.
+            let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+            let pin_source = choose_pin_source(pin_file, public_pin, interactive)?;
             let target_host = validate_explicit_endpoint(host.as_deref(), port)?;
             let out = match out {
                 Some(p) => p,
@@ -815,36 +826,16 @@ async fn command(cmd: Cmd) -> Result<()> {
                      Mac sharingd may reject clipboard pulls with -6708 unless the UUID is in IDSService.devices"
                 );
             }
-            if pin_file.is_none() {
+            if pin_source == PinSource::Public {
                 tracing::warn!(
-                    "pairing without --pin-file uses fixedPIN=\"public\" (trust on first use: the peer key is not authenticated, so pair only on a trusted LAN and pass --pin-file otherwise)"
+                    "pairing with the public PIN is trust on first use: the peer key is not authenticated, so pair only on a trusted LAN"
                 );
             }
             let stream = discover::connect_tcp_target(&target_host, port).await?;
             stream.set_nodelay(true).ok();
             let paired =
-                pair_setup::run_pair_setup(stream, pairing_id.as_deref(), || async move {
-                    if let Some(pf) = pin_file {
-                        tracing::info!(path = %pf.display(), "PairSetup M2 received; waiting for PIN file");
-                        let deadline =
-                            tokio::time::Instant::now() + std::time::Duration::from_secs(120);
-                        loop {
-                            if let Ok(text) = tokio::fs::read_to_string(&pf).await {
-                                let t = text.trim().to_string();
-                                if !t.is_empty() {
-                                    return Ok(t);
-                                }
-                            }
-                            if tokio::time::Instant::now() >= deadline {
-                                anyhow::bail!("timed out waiting for PIN file {}", pf.display());
-                            }
-                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                        }
-                    } else {
-                        Ok("public".to_string())
-                    }
-                })
-                .await?;
+                pair_setup::run_pair_setup(stream, pairing_id.as_deref(), || read_pin(pin_source))
+                    .await?;
             pair_setup::write_identity_json(&out, &paired)?;
             use sha2::Digest;
             let fp = hex::encode(&sha2::Sha256::digest(paired.peer_edpk.to_bytes())[..8]);
@@ -907,6 +898,70 @@ fn same_resolved_path(a: &std::path::Path, b: &std::path::Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(ca), Ok(cb)) => ca == cb,
         _ => a == b,
+    }
+}
+
+/// Where `ac-dc pair` gets the PairSetup PIN.
+#[derive(Debug, PartialEq, Eq)]
+enum PinSource {
+    File(PathBuf),
+    Prompt,
+    Public,
+}
+
+/// The unauthenticated public PIN is never a default: the caller must name a source or have a
+/// terminal to ask on.
+fn choose_pin_source(
+    pin_file: Option<PathBuf>,
+    public_pin: bool,
+    interactive: bool,
+) -> Result<PinSource> {
+    match (pin_file, public_pin) {
+        (Some(_), true) => anyhow::bail!("--pin-file and --public-pin cannot be combined"),
+        (Some(path), false) => Ok(PinSource::File(path)),
+        (None, true) => Ok(PinSource::Public),
+        (None, false) if interactive => Ok(PinSource::Prompt),
+        (None, false) => anyhow::bail!(
+            "no PIN source: run `ac-dc pair` in a terminal to type the PIN, pass --pin-file, or pass --public-pin to accept the unauthenticated public PIN"
+        ),
+    }
+}
+
+/// One trimmed, non-empty line from `input`.
+fn read_pin_line(mut input: impl std::io::BufRead) -> Result<String> {
+    let mut line = String::new();
+    anyhow::ensure!(
+        input.read_line(&mut line)? > 0,
+        "no PIN entered (end of input)"
+    );
+    let pin = line.trim();
+    anyhow::ensure!(!pin.is_empty(), "no PIN entered");
+    Ok(pin.to_string())
+}
+
+async fn read_pin(source: PinSource) -> Result<String> {
+    match source {
+        PinSource::Public => Ok("public".to_string()),
+        PinSource::Prompt => {
+            eprint!("Enter the PIN for the Mac: ");
+            tokio::task::spawn_blocking(|| read_pin_line(std::io::stdin().lock())).await?
+        }
+        PinSource::File(pf) => {
+            tracing::info!(path = %pf.display(), "PairSetup M2 received; waiting for PIN file");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+            loop {
+                if let Ok(text) = tokio::fs::read_to_string(&pf).await {
+                    let pin = text.trim();
+                    if !pin.is_empty() {
+                        return Ok(pin.to_string());
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    anyhow::bail!("timed out waiting for PIN file {}", pf.display());
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+        }
     }
 }
 
@@ -1042,6 +1097,43 @@ mod tests {
         let ghost = dir.path().join("ghost.json");
         assert!(same_resolved_path(&ghost, &ghost));
         assert!(!same_resolved_path(&ghost, &dir.path().join("ghost2.json")));
+    }
+
+    #[test]
+    fn pin_source_is_never_the_public_pin_unless_asked() {
+        let file = || Some(PathBuf::from("pin"));
+        assert_eq!(
+            choose_pin_source(file(), false, false).unwrap(),
+            PinSource::File(PathBuf::from("pin"))
+        );
+        assert_eq!(
+            choose_pin_source(None, true, false).unwrap(),
+            PinSource::Public
+        );
+        assert_eq!(
+            choose_pin_source(None, false, true).unwrap(),
+            PinSource::Prompt
+        );
+        assert_eq!(
+            choose_pin_source(file(), false, true).unwrap(),
+            PinSource::File(PathBuf::from("pin"))
+        );
+        assert!(choose_pin_source(None, false, false).is_err());
+        assert!(choose_pin_source(file(), true, true).is_err());
+    }
+
+    #[test]
+    fn pair_flags_for_the_pin_conflict() {
+        assert!(parse(&["pair", "--public-pin"]).is_ok());
+        assert!(parse(&["pair", "--pin-file", "p"]).is_ok());
+        assert!(parse(&["pair", "--public-pin", "--pin-file", "p"]).is_err());
+    }
+
+    #[test]
+    fn pin_line_is_trimmed_and_must_not_be_empty() {
+        assert_eq!(read_pin_line(&b"  1234 \nrest"[..]).unwrap(), "1234");
+        assert!(read_pin_line(&b""[..]).is_err());
+        assert!(read_pin_line(&b" \n"[..]).is_err());
     }
 
     #[test]

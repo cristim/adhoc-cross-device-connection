@@ -71,7 +71,9 @@ If you transferred `keys.json` manually (or need to specify an account IDS devic
 ac-dc pair --pairing-id <IDS-DEVICE-UUID>
 ```
 
-`ac-dc pair` auto-discovers your Mac over `_companion-link._tcp.local.`, completes `PairSetup M1..M6` (`_pwTy=0`, `_auTy=8`, `fixedPIN="public"`), and saves `~/.local/share/ac-dc/rpidentity.json` (mode `0600`). Use `--host` and `--port` to target a specific address.
+`ac-dc pair` auto-discovers your Mac over `_companion-link._tcp.local.`, completes `PairSetup M1..M6` (`_pwTy=0`, `_auTy=8`) and saves `~/.local/share/ac-dc/rpidentity.json` (mode `0600`). Use `--host` and `--port` to target a specific address.
+
+The PairSetup PIN comes from one of three places. In a terminal, `ac-dc pair` asks for it once the Mac has answered the first exchange, so a PIN that the Mac displays can be read and typed. A Mac that expects the fixed public PIN rejects any other value, so use `--public-pin` for it. `--pin-file <path>` waits up to two minutes for a file holding the PIN, for scripts. `--public-pin` sends the fixed public PIN; the peer key is then not authenticated, so another device on the LAN could answer in the Mac's place, and you should use it only on a network you trust. Without a terminal and without `--pin-file` or `--public-pin`, `ac-dc pair` refuses to run. `receive-key` pairs automatically with the public PIN after the key transfer.
 
 ### 3. Pull Once or Run Continuous Bidirectional Sync
 
