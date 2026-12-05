@@ -1704,63 +1704,369 @@ mod tests {
             json.len() < 65536,
             "snapshot is {} bytes, still over the panel's display limit",
             json.len()
+        );
     }
 
     #[tokio::test]
-    async fn start_receive_rejects_contacts_only_without_record() {
-        let dir = tempfile::tempdir().unwrap();
-        let state = idle_state();
-        let mut req = request("receive");
-        req.contacts_only = Some(true);
-        let reply = start_receive_with_identity(state.clone(), req, dir.path()).await;
-        assert!(!reply.ok);
+    async fn decide_reports_expired_when_the_receive_loop_already_gave_up() {
+        let state = test_state(Arc::new(MockOps::new()));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        drop(rx);
+        {
+            let mut s = state.lock().await;
+            s.pending = Some(Pending {
+                id: 1,
+                sender: "Test Mac".into(),
+                items: vec!["photo.jpg".into()],
+                decision: tx,
+            });
+        }
+
+        let reply = decide(state.clone(), true, None).await;
+
+        assert!(!reply.ok, "expired decision was reported as accepted");
         assert!(
-            reply.message.contains("validation_record.cms"),
+            reply.message.contains("expired"),
             "unexpected message: {}",
             reply.message
         );
         let s = state.lock().await;
-        assert!(s.task.is_none());
-        assert_eq!(s.phase, "idle");
+        assert!(s.pending.is_none());
     }
 
     #[tokio::test]
-    async fn status_surfaces_last_error_and_send_progress() {
-        let state = idle_state();
-        {
+    async fn decide_rejects_a_stale_pending_id_without_touching_the_current_one() {
+        let state = test_state(Arc::new(MockOps::new()));
+        let (tx1, rx1) = tokio::sync::oneshot::channel();
+        let (tx2, mut rx2) = tokio::sync::oneshot::channel();
+        let stale_id = {
             let mut s = state.lock().await;
-            s.phase = "error".into();
-            s.last_error = Some("peer timed out".into());
-        }
-        let err_reply = status_reply(&*state.lock().await);
-        assert_eq!(err_reply.message, "peer timed out");
-        assert!(err_reply.data.is_none());
+            let id1 = s.alloc_pending_id();
+            s.pending = Some(Pending {
+                id: id1,
+                sender: "Mac A".into(),
+                items: vec!["a.jpg".into()],
+                decision: tx1,
+            });
+            // A second Ask overwrites the first pending, dropping its oneshot,
+            // exactly as today's receive loop already does.
+            let id2 = s.alloc_pending_id();
+            s.pending = Some(Pending {
+                id: id2,
+                sender: "Mac B".into(),
+                items: vec!["b.jpg".into()],
+                decision: tx2,
+            });
+            id1
+        };
+        drop(rx1);
 
-        {
-            let mut s = state.lock().await;
-            s.phase = "sending".into();
-            s.last_error = None;
-            s.send_progress = Some((512, 1024));
-        }
-        let prog_reply = status_reply(&*state.lock().await);
-        assert_eq!(prog_reply.message, "sending");
-        assert_eq!(
-            prog_reply.data,
-            Some(serde_json::json!({"sent": 512, "total": 1024}))
+        let reply = decide(state.clone(), true, Some(stale_id)).await;
+
+        assert!(!reply.ok, "stale id was accepted");
+        assert!(
+            reply.message.contains("different transfer"),
+            "unexpected message: {}",
+            reply.message
+        );
+        assert!(
+            rx2.try_recv().is_err(),
+            "the current pending's oneshot was resolved by a stale decision"
+        );
+        let s = state.lock().await;
+        assert!(
+            s.pending.is_some(),
+            "the current pending was cleared by a stale decision"
         );
     }
 
     #[tokio::test]
-    async fn discover_rejects_when_sending() {
-        let state = idle_state();
+    async fn decide_accepts_the_current_id_or_no_id_at_all() {
+        let mut seen_ids = Vec::new();
+        for use_id in [false, true] {
+            let state = test_state(Arc::new(MockOps::new()));
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let id = {
+                let mut s = state.lock().await;
+                let id = s.alloc_pending_id();
+                assert!(id > 0 && id < (1u64 << 53), "unexpected pending id {id}");
+                s.pending = Some(Pending {
+                    id,
+                    sender: "Test Mac".into(),
+                    items: vec!["photo.jpg".into()],
+                    decision: tx,
+                });
+                id
+            };
+            seen_ids.push(id);
+
+            let reply = decide(state.clone(), true, use_id.then_some(id)).await;
+
+            assert!(reply.ok, "use_id={use_id} was rejected: {}", reply.message);
+            assert_eq!(rx.await, Ok(true));
+            let s = state.lock().await;
+            assert!(s.pending.is_none());
+        }
+        assert_ne!(
+            seen_ids[0], seen_ids[1],
+            "independent daemon states must not collide on pending approval IDs"
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_clipboard_sync_aborts_the_reporter_so_late_reports_do_not_undo_pause() {
+        let state = test_state(Arc::new(MockOps::new()));
+        let (status_tx, mut status_rx) = tokio::sync::mpsc::unbounded_channel();
+        let reporter_state = state.clone();
+        let reporter = tokio::spawn(async move {
+            while let Some(status) = status_rx.recv().await {
+                let mut st = reporter_state.lock().await;
+                st.snapshot.clipboard = Some(status);
+                st.publish();
+            }
+        });
         {
             let mut s = state.lock().await;
-            s.phase = "sending".into();
-            s.task = Some(tokio::spawn(async {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-            }));
+            s.snapshot.clipboard = Some(crate::ipc::ClipboardStatus {
+                available: true,
+                state: "listening".into(),
+                last_item_kind: None,
+                last_error: None,
+            });
+            s.clipboard_task = Some(tokio::spawn(async {}));
+            s.clipboard_reporter = Some(reporter);
         }
-        let reply = discover(state.clone()).await;
+
+        let reply = stop_clipboard_sync(state.clone()).await;
+        assert!(reply.ok);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // A clipboard status that was already in flight when stop was requested.
+        let _ = status_tx.send(crate::ipc::ClipboardStatus {
+            available: true,
+            state: "listening".into(),
+            last_item_kind: None,
+            last_error: None,
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let s = state.lock().await;
+        assert_eq!(
+            s.snapshot.clipboard.as_ref().map(|c| c.state.as_str()),
+            Some("paused"),
+            "a late reporter message undid the pause"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_clipboard_sync_publishes_stopped_on_a_clean_exit() {
+        let state = test_state(Arc::new(MockOps::new()));
+        {
+            let mut s = state.lock().await;
+            s.snapshot.clipboard = Some(crate::ipc::ClipboardStatus {
+                available: true,
+                state: "listening".into(),
+                last_item_kind: None,
+                last_error: None,
+            });
+            s.clipboard_task = Some(tokio::spawn(async {}));
+        }
+
+        finish_clipboard_sync(&state, 0, Ok(())).await;
+
+        let s = state.lock().await;
+        let status = s.snapshot.clipboard.as_ref().expect("clipboard status");
+        assert_eq!(status.state, "stopped");
+        assert!(!status.available);
+        assert!(s.clipboard_task.is_none());
+    }
+
+    #[tokio::test]
+    async fn apply_clipboard_status_drops_a_stale_run_without_overwriting_state() {
+        let state = test_state(Arc::new(MockOps::new()));
+        {
+            let mut s = state.lock().await;
+            s.clipboard_run = 1;
+            s.snapshot.clipboard = Some(crate::ipc::ClipboardStatus {
+                available: false,
+                state: "paused".into(),
+                last_item_kind: None,
+                last_error: None,
+            });
+        }
+
+        let stale = crate::ipc::ClipboardStatus {
+            available: true,
+            state: "watching".into(),
+            last_item_kind: None,
+            last_error: None,
+        };
+        let applied = apply_clipboard_status(&state, 0, stale).await;
+
+        assert!(!applied, "a status from a superseded run must be dropped");
+        let s = state.lock().await;
+        assert_eq!(
+            s.snapshot.clipboard.as_ref().unwrap().state,
+            "paused",
+            "a stale run must not overwrite the current run's state"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_clipboard_sync_ignores_a_stale_run() {
+        let state = test_state(Arc::new(MockOps::new()));
+        {
+            let mut s = state.lock().await;
+            s.clipboard_run = 2;
+            s.snapshot.clipboard = Some(crate::ipc::ClipboardStatus {
+                available: true,
+                state: "watching".into(),
+                last_item_kind: None,
+                last_error: None,
+            });
+            s.clipboard_task = Some(tokio::spawn(async {}));
+        }
+
+        // Models a task finishing (e.g. with an error) after it was already
+        // superseded by a newer run; it must not clear the new run's task
+        // handle or overwrite its status.
+        finish_clipboard_sync(&state, 1, Err(anyhow::anyhow!("stale failure"))).await;
+
+        let s = state.lock().await;
+        assert_eq!(s.snapshot.clipboard.as_ref().unwrap().state, "watching");
+        assert!(s.clipboard_task.is_some());
+    }
+
+    struct CapturingOps {
+        captured_first: Mutex<Option<watch::Sender<(u64, u64)>>>,
+        call_count: AtomicUsize,
+    }
+
+    struct NoRadio;
+    impl RadioHandle for NoRadio {
+        fn renew(&mut self) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stop(&mut self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    impl ServiceOps for CapturingOps {
+        fn start_radio(&self, _seconds: u64) -> BoxFuture<'_, Result<Box<dyn RadioHandle>>> {
+            Box::pin(async { Ok(Box::new(NoRadio) as Box<dyn RadioHandle>) })
+        }
+        fn run_airdrop(&self, _cfg: airdrop::Config) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn browse_peers<'a>(
+            &'a self,
+            _iface: &'a str,
+            _identity: &'a Path,
+        ) -> BoxFuture<'a, Result<Vec<airdrop::peers::Peer>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn send_transfer<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+            _identity: &'a Path,
+            _name: &'a str,
+            _files: Vec<PathBuf>,
+            _links: Vec<String>,
+            progress: watch::Sender<(u64, u64)>,
+        ) -> BoxFuture<'a, Result<String>> {
+            Box::pin(async move {
+                let first = self.call_count.fetch_add(1, Ordering::SeqCst) == 0;
+                if first {
+                    *self.captured_first.lock().await = Some(progress);
+                }
+                std::future::pending::<()>().await;
+                #[allow(unreachable_code)]
+                Ok(String::new())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_send_stops_stale_progress_from_corrupting_the_replacement_send() {
+        let ops = Arc::new(CapturingOps {
+            captured_first: Mutex::new(None),
+            call_count: AtomicUsize::new(0),
+        });
+        let state = test_state(ops.clone());
+
+        let mut req1 = request("send");
+        req1.host = Some("fe80::1%awdl0".into());
+        assert!(start_send(state.clone(), req1).await.ok);
+
+        let progress_tx = loop {
+            if let Some(tx) = ops.captured_first.lock().await.clone() {
+                break tx;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+
+        assert!(cancel_send(state.clone()).await.ok);
+        {
+            let s = state.lock().await;
+            assert!(s.snapshot.active_transfer.is_none());
+        }
+
+        let mut req2 = request("send");
+        req2.host = Some("fe80::2%awdl0".into());
+        assert!(start_send(state.clone(), req2).await.ok);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        {
+            let s = state.lock().await;
+            let active = s
+                .snapshot
+                .active_transfer
+                .as_ref()
+                .expect("replacement send has no active_transfer");
+            assert_eq!(active.target, "fe80::2%awdl0");
+            assert_eq!(active.sent_bytes, 0);
+        }
+
+        // A progress update from the cancelled first send racing in now must
+        // not overwrite the replacement send's byte counts.
+        let _ = progress_tx.send((999, 999));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let s = state.lock().await;
+        let active = s
+            .snapshot
+            .active_transfer
+            .as_ref()
+            .expect("replacement send's active_transfer vanished");
+        assert_eq!(active.target, "fe80::2%awdl0");
+        assert_eq!(
+            active.sent_bytes, 0,
+            "stale progress from the cancelled send corrupted the replacement send"
+        );
+    }
+
+    struct SlowStopRadio {
+        stop_started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl RadioHandle for SlowStopRadio {
+        fn renew(&mut self) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stop(&mut self) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                self.stop_started.notify_one();
+                self.release.notified().await;
+            })
+        }
+    }
+
+    struct SlowStopOps {
+        stop_started: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    }
+    impl ServiceOps for SlowStopOps {
         assert!(!reply.ok);
         assert!(reply.message.contains("while sending"));
         let task = state.lock().await.task.take();
