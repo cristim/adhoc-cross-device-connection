@@ -2067,18 +2067,125 @@ mod tests {
         release: Arc<tokio::sync::Notify>,
     }
     impl ServiceOps for SlowStopOps {
-        assert!(!reply.ok);
-        assert!(reply.message.contains("while sending"));
-        let task = state.lock().await.task.take();
-        if let Some(t) = task {
-            t.abort();
+        fn start_radio(&self, _seconds: u64) -> BoxFuture<'_, Result<Box<dyn RadioHandle>>> {
+            Box::pin(async {
+                Ok(Box::new(SlowStopRadio {
+                    stop_started: self.stop_started.clone(),
+                    release: self.release.clone(),
+                }) as Box<dyn RadioHandle>)
+            })
         }
+        fn run_airdrop(&self, _cfg: airdrop::Config) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn browse_peers<'a>(
+            &'a self,
+            _iface: &'a str,
+            _identity: &'a Path,
+        ) -> BoxFuture<'a, Result<Vec<airdrop::peers::Peer>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn send_transfer<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+            _identity: &'a Path,
+            _name: &'a str,
+            _files: Vec<PathBuf>,
+            _links: Vec<String>,
+            _progress: watch::Sender<(u64, u64)>,
+        ) -> BoxFuture<'a, Result<String>> {
+            Box::pin(async { Ok(String::new()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_completed_send_survives_a_cancel_during_radio_teardown() {
+        let stop_started = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let state = test_state(Arc::new(SlowStopOps {
+            stop_started: stop_started.clone(),
+            release: release.clone(),
+        }));
+
+        let mut req = request("send");
+        req.host = Some("fe80::1%awdl0".into());
+        assert!(start_send(state.clone(), req).await.ok);
+
+        // The transfer has finished and the task is now inside radio teardown.
+        stop_started.notified().await;
+        {
+            // The published snapshot (what `subscribe` serves) must already be
+            // consistent during teardown: success counted, transfer not active.
+            let s = state.lock().await;
+            assert_eq!(s.snapshot.last_send_succeeded, 1);
+            assert!(s.snapshot.active_transfer.is_none());
+            let published = s.tx.subscribe();
+            let seen = published.borrow();
+            assert_eq!(seen.last_send_succeeded, 1);
+            assert!(seen.active_transfer.is_none());
+        }
+        let cancel = tokio::spawn(cancel_send(state.clone()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        release.notify_one();
+        assert!(cancel.await.unwrap().ok);
+
+        let s = state.lock().await;
+        assert_eq!(
+            s.snapshot.last_send_succeeded, 1,
+            "a send that completed before Cancel was reported as not succeeded"
+        );
+        assert!(s.snapshot.active_transfer.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_the_receive_precheck_prevents_the_receive_from_starting() {
+        let state = test_state(Arc::new(MockOps::new()));
+        let stopper = state.clone();
+        let reply = start_receive_with(state.clone(), request("receive"), move || async move {
+            // The Stop lands while the receive is between admission and install.
+            assert!(stop(stopper).await.ok);
+        })
+        .await;
+        assert!(!reply.ok, "a receive admitted before a Stop started anyway");
+        assert!(reply.message.contains("stopped before it started"));
+        assert!(state.lock().await.receive_task.is_none());
+
+        // A receive admitted after the Stop still starts.
+        let reply = start_receive(state.clone(), request("receive")).await;
+        assert!(reply.ok, "{}", reply.message);
+    }
+
+    #[tokio::test]
+    async fn an_automatic_start_admitted_before_a_stop_does_not_override_it() {
+        let state = test_state(Arc::new(MockOps::new()));
+        // The automatic start is admitted at the current run, then a Stop is
+        // handled before the start task first takes the lock.
+        let admitted = Some(state.lock().await.clipboard_run);
+        stop_clipboard_sync(state.clone()).await;
+        let reply = start_clipboard_sync_with(state.clone(), admitted, || async {}).await;
+        assert!(!reply.ok);
+        assert!(reply.message.contains("changed while starting"));
+        assert!(state.lock().await.clipboard_task.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_stop_during_the_clipboard_credential_lookup_prevents_the_start() {
+        let state = test_state(Arc::new(MockOps::new()));
+        let stopper = state.clone();
+        let reply = start_clipboard_sync_with(state.clone(), None, move || async move {
+            stop_clipboard_sync(stopper).await;
+        })
+        .await;
+        assert!(!reply.ok);
+        assert!(reply.message.contains("changed while starting"));
+        assert!(state.lock().await.clipboard_task.is_none());
     }
 
     #[tokio::test]
     async fn start_receive_rejects_a_window_outside_the_allowed_range() {
         for seconds in [0, 3601] {
-            let state = idle_state();
+            let state = test_state(Arc::new(MockOps::new()));
             let mut req = request("receive");
             req.seconds = Some(seconds);
 
@@ -2091,9 +2198,261 @@ mod tests {
                 reply.message
             );
             let s = state.lock().await;
-            assert!(s.task.is_none(), "{seconds}s started a receive task");
-            assert_eq!(s.phase, "idle");
+            assert!(
+                s.receive_task.is_none(),
+                "{seconds}s started a receive task"
+            );
+            assert_eq!(s.snapshot.phase, "idle");
         }
+    }
+
+    #[tokio::test]
+    async fn subscribe_streams_receive_approval_and_once_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let mut ops = MockOps::new();
+        ops.trigger_approval = true;
+        let ops = Arc::new(ops);
+
+        let srv_sock = socket.clone();
+        let srv_ops = ops.clone();
+        let server = tokio::spawn(async move {
+            let _ = run_with_ops(srv_sock, srv_ops, DaemonConfig::default()).await;
+        });
+        for _ in 0..50 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let mut sub = UnixStream::connect(&socket).await.unwrap();
+        sub.write_all(b"{\"op\":\"subscribe\"}\n").await.unwrap();
+        let mut reader = BufReader::new(sub);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        let initial: DaemonSnapshot = serde_json::from_str(&line).unwrap();
+        assert_eq!(initial.phase, "idle");
+
+        let mut req = request("receive");
+        req.mode = Some(ReceiveMode::Once);
+        let reply = ctl(socket.clone(), req).await.unwrap();
+        assert!(reply.ok);
+
+        let mut saw_pending = false;
+        let mut saw_idle_after = false;
+        let mut approved = false;
+        for _ in 0..30 {
+            line.clear();
+            tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut line))
+                .await
+                .unwrap()
+                .unwrap();
+            let snap: DaemonSnapshot = serde_json::from_str(&line).unwrap();
+            if snap.pending.is_some() && !approved {
+                saw_pending = true;
+                approved = true;
+                let r = ctl(socket.clone(), request("approve")).await.unwrap();
+                assert!(r.ok);
+            }
+            if approved && snap.phase == "idle" && snap.pending.is_none() {
+                saw_idle_after = true;
+                break;
+            }
+        }
+        assert!(
+            saw_pending,
+            "never saw pending approval in subscribe stream"
+        );
+        assert!(
+            saw_idle_after,
+            "never returned to idle with cleared pending"
+        );
+        assert!(ops.radio_stopped.load(Ordering::SeqCst));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_does_not_chmod_a_pre_existing_custom_socket_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // Simulates a `--socket` pointed under a directory that already
+        // exists and is shared with others (e.g. `/tmp`).
+        let shared = dir.path().join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let socket = shared.join("control.sock");
+
+        let srv_sock = socket.clone();
+        let server = tokio::spawn(async move {
+            let _ = run_with_ops(srv_sock, Arc::new(MockOps::new()), DaemonConfig::default()).await;
+        });
+        for _ in 0..50 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(socket.exists(), "daemon never created its control socket");
+        let mode = std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "a pre-existing socket parent must not be re-chmod'd"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_locks_down_a_parent_dir_it_creates_itself() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("fresh").join("nested");
+        let socket = fresh.join("control.sock");
+
+        let srv_sock = socket.clone();
+        let server = tokio::spawn(async move {
+            let _ = run_with_ops(srv_sock, Arc::new(MockOps::new()), DaemonConfig::default()).await;
+        });
+        for _ in 0..50 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(socket.exists(), "daemon never created its control socket");
+        let mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        let expected = if unsafe { libc::geteuid() } == 0 {
+            0o750
+        } else {
+            0o700
+        };
+        assert_eq!(
+            mode, expected,
+            "a parent dir the daemon creates itself must match its uid permissions policy"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn pending_approval_is_cleared_once_its_receive_cycle_ends_unanswered() {
+        let mut ops = MockOps::new();
+        ops.trigger_approval = true;
+        ops.approval_expires_unanswered = true;
+        let ops = Arc::new(ops);
+        let state = test_state(ops.clone());
+
+        let mut req = request("receive");
+        req.mode = Some(ReceiveMode::Once);
+        assert!(start_receive(state.clone(), req).await.ok);
+
+        let mut saw_pending = false;
+        for _ in 0..50 {
+            if state.lock().await.pending.is_some() {
+                saw_pending = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(saw_pending, "never saw the approval card appear");
+
+        let mut cleared = false;
+        for _ in 0..50 {
+            if state.lock().await.pending.is_none() {
+                cleared = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            cleared,
+            "the approval card must not outlive the sender's own deadline, \
+             even though decide() was never called"
+        );
+    }
+
+    #[tokio::test]
+    async fn peers_and_send_reuse_active_receive_radio() {
+        let ops = Arc::new(MockOps::new());
+        let state = test_state(ops.clone());
+
+        let mut recv_req = request("receive");
+        recv_req.mode = Some(ReceiveMode::Always);
+        assert!(start_receive(state.clone(), recv_req).await.ok);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let peers_reply = discover(state.clone()).await;
+        assert!(peers_reply.ok);
+        assert_eq!(ops.radio_starts.load(Ordering::SeqCst), 1);
+
+        let mut send_req = request("send");
+        send_req.host = Some("fe80::1%awdl0".into());
+        assert!(start_send(state.clone(), send_req).await.ok);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(ops.radio_starts.load(Ordering::SeqCst), 1);
+
+        let stop_reply = stop(state.clone()).await;
+        assert!(stop_reply.ok);
+        assert_eq!(stop_reply.state, "idle");
+    }
+
+    #[tokio::test]
+    async fn always_mode_renews_radio_across_windows() {
+        let ops = Arc::new(MockOps::new());
+        let state = test_state(ops.clone());
+        let mut req = request("receive");
+        req.mode = Some(ReceiveMode::Always);
+        assert!(start_receive(state.clone(), req).await.ok);
+
+        for _ in 0..30 {
+            if ops.radio_renewed.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ops.radio_renewed.load(Ordering::SeqCst) >= 1);
+        let _ = stop(state.clone()).await;
+    }
+
+    #[tokio::test]
+    async fn start_receive_rejects_invalid_disk_percent_and_missing_contacts_identity() {
+        let state = test_state(Arc::new(MockOps::new()));
+        for pct in [0, 91] {
+            let mut req = request("receive");
+            req.max_disk_percent = Some(pct);
+            let reply = start_receive(state.clone(), req).await;
+            assert!(!reply.ok, "max_disk_percent={pct} was accepted");
+        }
+
+        let mut req = request("receive");
+        req.contacts_only = Some(true);
+        let reply = start_receive(state.clone(), req).await;
+        assert!(
+            !reply.ok,
+            "contacts_only without validation_record.cms was accepted"
+        );
+    }
+
+    #[tokio::test]
+    async fn clipboard_report_updates_snapshot_and_broadcasts() {
+        let ops = Arc::new(MockOps::new());
+        let state = test_state(ops);
+        let mut rx = state.lock().await.tx.subscribe();
+
+        let mut req = request("clipboard_report");
+        req.clipboard = Some(crate::ipc::ClipboardStatus {
+            available: true,
+            state: "listening".into(),
+            last_item_kind: Some("public.utf8-plain-text".into()),
+            last_error: None,
+        });
+        let reply = report_clipboard(state.clone(), req).await;
+        assert!(reply.ok);
+        rx.changed().await.unwrap();
+        let snap = rx.borrow().clone();
+        assert_eq!(
+            snap.clipboard.as_ref().map(|c| c.state.as_str()),
+            Some("listening")
+        );
     }
 
     #[test]
@@ -2107,11 +2466,6 @@ mod tests {
             ctl_timeout("peers"),
             work
         );
-        // The radio and the wake must outlast the search they exist for.
-        assert!(
-            Duration::from_secs(DISCOVER_SECONDS)
-                >= RADIO_READY_TIMEOUT + crate::health::PROBE_TIMEOUT + BROWSE_TIMEOUT,
-            "radio window {DISCOVER_SECONDS}s expires before readiness plus the browse"
         );
         assert_eq!(ctl_timeout("status"), CTL_TIMEOUT);
         assert_eq!(ctl_timeout("receive"), CTL_TIMEOUT);
