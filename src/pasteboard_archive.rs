@@ -1028,6 +1028,58 @@ mod tests {
         t.insert("offset".into(), offset);
         t.insert("dataSize".into(), Value::Integer(size.into()));
         t
+    }
+
+    #[test]
+    fn rejects_negative_wrapped_offset() {
+        let mut wrapped = Dictionary::new();
+        wrapped.insert("NS.integer".into(), Value::Integer((-1i64).into()));
+        let bytes = archive_with_types(
+            vec![type_range(Value::Dictionary(wrapped), 2)],
+            vec![1, 2, 3, 4],
+        );
+        let err = decode_wrapper(&bytes).unwrap_err();
+        assert!(format!("{err:#}").contains("negative"), "got: {err:#}");
+    }
+
+    #[test]
+    fn rejects_many_types_sharing_one_large_range() {
+        // Each type is within bounds, but together they would expand ~20 MiB.
+        let mib = 1024 * 1024;
+        let types = (0..20)
+            .map(|_| type_range(Value::Integer(0.into()), mib as i64))
+            .collect();
+        let bytes = archive_with_types(types, vec![7u8; mib]);
+        let Err(err) = decode_wrapper(&bytes) else {
+            panic!("budget must reject");
+        };
+        assert!(format!("{err:#}").contains("decoded"), "got: {err:#}");
+    }
+
+    #[test]
+    fn non_dictionary_root_error_names_its_kind() {
+        let mut top = Dictionary::new();
+        top.insert("root".into(), Value::Uid(Uid::new(1)));
+        let mut root = Dictionary::new();
+        root.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+        root.insert("$top".into(), Value::Dictionary(top));
+        root.insert(
+            "$objects".into(),
+            Value::Array(vec![
+                Value::String("$null".into()),
+                Value::String("some text".into()),
+            ]),
+        );
+        let mut bytes = Vec::new();
+        Value::Dictionary(root)
+            .to_writer_binary(&mut bytes)
+            .unwrap();
+        let err = decode_wrapper(&bytes).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("root object is a string"), "got: {msg}");
+        assert!(!msg.contains("some text"), "contents must not leak: {msg}");
+    }
+
     #[test]
     fn rejects_cyclic_uid_and_truncated_plist() {
         let mut objects: Vec<Value> = vec![Value::String("$null".into())];
@@ -1046,5 +1098,103 @@ mod tests {
             .unwrap();
         assert!(decode_wrapper(&bytes).is_err());
         assert!(decode_wrapper(b"bplist00truncated").is_err());
+    }
+
+    // `plist` 1.10.1's binary reader has no API to force an actual shared
+    // offset-table entry from a `Value` tree (its writer has no notion of
+    // object identity), so the exact "revisited shared object" expansion
+    // CodeRabbit flagged cannot be constructed through the available crate
+    // API. This instead proves the mechanism the fix adds: `decode_wrapper`
+    // now charges a node budget while building the `Value` tree itself
+    // (`decode_plist_bounded`), before `Archive` ever runs, so a flat plist
+    // that is small on the wire but exceeds that budget is rejected at parse
+    // time with a distinct message from `Archive`'s own (post-parse) one.
+    #[test]
+    fn rejects_a_plist_whose_raw_node_count_exceeds_the_parse_time_budget() {
+        let filler: Vec<Value> = (0..MAX_NODES + 100)
+            .map(|i| Value::String(format!("filler-{i}")))
+            .collect();
+        let mut bytes = Vec::new();
+        Value::Array(filler).to_writer_binary(&mut bytes).unwrap();
+        assert!(
+            bytes.len() <= MAX_ARCHIVE_BYTES,
+            "fixture must stay under the wire-size cap to prove this is a \
+             count limit, not the pre-existing byte-size one"
+        );
+
+        let err = decode_wrapper(&bytes).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("node budget") && msg.contains("while parsing"),
+            "expected a parse-time node budget error, got: {msg}"
+        );
+    }
+
+    /// Minimal binary plist helper: writes `objects` with a 4-byte offset table
+    /// and 1-byte object refs so tests can craft shared-object references or
+    /// non-string dictionary keys directly.
+    fn craft_bplist(objects: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = b"bplist00".to_vec();
+        let mut offsets = Vec::with_capacity(objects.len());
+        for obj in objects {
+            offsets.push(out.len() as u32);
+            out.extend_from_slice(obj);
+        }
+        let offset_table_offset = out.len() as u64;
+        for off in offsets {
+            out.extend_from_slice(&off.to_be_bytes());
+        }
+        // 32-byte trailer: 6 unused, offset_int_size=4, object_ref_size=1,
+        // num_objects, top_object=0, offset_table_offset.
+        out.extend_from_slice(&[0u8; 6]);
+        out.push(4);
+        out.push(1);
+        out.extend_from_slice(&(objects.len() as u64).to_be_bytes());
+        out.extend_from_slice(&0u64.to_be_bytes());
+        out.extend_from_slice(&offset_table_offset.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn rejects_shared_object_byte_amplification_at_parse_time() {
+        // Object 0: array of 200 refs to object 1 (only 201 nodes < MAX_NODES).
+        let mut arr = vec![0xaf, 0x10, 200]; // array, 1-byte int count = 200
+        arr.extend(std::iter::repeat_n(1u8, 200));
+        // Object 1: 100 KiB Data blob -> wire size ~100 KiB, expanded ~20 MiB > MAX_DECODED_BYTES.
+        let blob_len: u32 = 100 * 1024;
+        let mut data = vec![0x4f, 0x12]; // data, 4-byte int length
+        data.extend_from_slice(&blob_len.to_be_bytes());
+        data.resize(data.len() + blob_len as usize, 0x41);
+
+        let bytes = craft_bplist(&[arr, data]);
+        assert!(bytes.len() < 200 * 1024);
+        let err = decode_plist_bounded(&bytes).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("byte budget"),
+            "expected parse-time byte budget error, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn non_string_dictionary_key_error_does_not_leak_bytes() {
+        // Object 0: dict with 1 entry (key=obj 1, val=obj 2).
+        let dict = vec![0xd1, 1, 2];
+        // Object 1: Data containing secret text.
+        let secret = b"SECRET_KEY_BYTES";
+        let mut key_data = vec![0x4f, 0x10, secret.len() as u8];
+        key_data.extend_from_slice(secret);
+        // Object 2: boolean true.
+        let val = vec![0x09];
+
+        let bytes = craft_bplist(&[dict, key_data, val]);
+        let err = decode_plist_bounded(&bytes).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("non-string plist dictionary key: data"),
+            "got: {msg}"
+        );
+        assert!(!msg.contains("SECRET"), "key bytes leaked: {msg}");
+        assert!(!msg.contains("83"), "raw decimal bytes leaked: {msg}");
     }
 }
