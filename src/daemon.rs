@@ -1283,7 +1283,166 @@ async fn apply_clipboard_status(
 async fn start_clipboard_sync(state: Arc<Mutex<State>>) -> Reply {
     start_clipboard_sync_with(state, None, || async {}).await
 }
+
+/// `admitted_run` is the clipboard run the caller was admitted at; `None` reads
+/// it when the start first takes the lock. `between` runs after the credential
+/// lookup and before the state lock is retaken; tests use it to land a Stop in
+/// that window.
+async fn start_clipboard_sync_with<F, Fut>(
+    state: Arc<Mutex<State>>,
+    admitted_run: Option<u64>,
+    between: F,
+) -> Reply
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    // A running task wins over the credential check: a repeat start must not
+    // overwrite a healthy clipboard status with "unpaired".
+    let admitted_run = {
+        let s = state.lock().await;
+        if s.clipboard_task.as_ref().is_some_and(|t| !t.is_finished()) {
+            return ok_reply(&s, "clipboard sync already running", None);
+        }
+        admitted_run.unwrap_or(s.clipboard_run)
+    };
+
+    // Path resolution and the existence checks touch the home directory, so
+    // they run off the executor and outside the State lock.
+    let located = tokio::task::spawn_blocking(|| -> Result<(PathBuf, PathBuf, bool)> {
+        let keys =
+            crate::keystore::resolve_path(None, crate::keystore::default_keys_path, "keys.json")?;
+        let identity = crate::keystore::resolve_path(
+            None,
+            crate::keystore::default_rpidentity_path,
+            "rpidentity.json",
+        )?;
+        let present = keys.exists() && identity.exists();
+        Ok((keys, identity, present))
+    })
+    .await
+    .unwrap_or_else(|e| Err(anyhow::anyhow!("credential lookup failed: {e}")));
+    between().await;
+
+    let mut s = state.lock().await;
+    if s.clipboard_task.as_ref().is_some_and(|t| !t.is_finished()) {
+        return ok_reply(&s, "clipboard sync already running", None);
     }
+    if s.clipboard_run != admitted_run {
+        return err_reply(&s, "clipboard sync changed while starting; retry");
+    }
+    let (keys, identity) = match located {
+        Ok((keys, identity, true)) => (keys, identity),
+        Ok((_, _, false)) => {
+            s.snapshot.clipboard = Some(crate::ipc::ClipboardStatus {
+                available: false,
+                state: "unpaired".into(),
+                last_item_kind: None,
+                last_error: Some("Run ac-dc receive-key & ac-dc pair".into()),
+            });
+            s.publish();
+            return err_reply(&s, "clipboard sync requires keys.json and rpidentity.json");
+        }
+        Err(e) => {
+            s.snapshot.clipboard = Some(crate::ipc::ClipboardStatus {
+                available: false,
+                state: "error".into(),
+                last_item_kind: None,
+                last_error: Some(format!("{e:#}")),
+            });
+            s.publish();
+            return err_reply(&s, format!("clipboard sync credential paths: {e:#}"));
+        }
+    };
+
+    s.clipboard_run += 1;
+    let my_run = s.clipboard_run;
+
+    let (status_tx, mut status_rx) = tokio::sync::mpsc::unbounded_channel();
+    let reporter_state = state.clone();
+    let reporter_task = tokio::spawn(async move {
+        while let Some(status) = status_rx.recv().await {
+            if !apply_clipboard_status(&reporter_state, my_run, status).await {
+                // A stop or a later run already invalidated this run; an
+                // abort() queued behind the state lock does not guarantee
+                // this update never lands, so the run id must gate it too.
+                break;
+            }
+        }
+    });
+    s.clipboard_reporter = Some(reporter_task);
+
+    let task_state = state.clone();
+    s.clipboard_task = Some(tokio::spawn(async move {
+        let res = crate::orchestrate::run_with_reporter(
+            crate::orchestrate::AutoConfig {
+                keys,
+                identity_path: identity,
+                instance: None,
+                host: None,
+                port: None,
+                loopback: false,
+                notify: true,
+            },
+            Some(status_tx),
+        )
+        .await;
+        finish_clipboard_sync(&task_state, my_run, res).await;
+    }));
+    ok_reply(&s, "clipboard sync started", None)
+}
+
+/// Reports the clipboard watcher's own exit, including a clean `Ok(())` (for
+/// example the broadcaster finishing without error), so the panel never keeps
+/// showing a stale "watching"/"listening" status after the task is gone.
+/// Skips entirely if `run_id` is no longer the current run: a stop or a
+/// later run already owns `clipboard_task`/`snapshot.clipboard`, and this
+/// stale run must not clear or overwrite either.
+async fn finish_clipboard_sync(state: &Arc<Mutex<State>>, run_id: u64, res: Result<()>) {
+    let mut st = state.lock().await;
+    if st.clipboard_run != run_id {
+        return;
+    }
+    st.clipboard_task = None;
+    st.snapshot.clipboard = Some(match res {
+        Ok(()) => crate::ipc::ClipboardStatus {
+            available: false,
+            state: "stopped".into(),
+            last_item_kind: None,
+            last_error: None,
+        },
+        Err(e) => {
+            let msg = format!("{e:#}");
+            tracing::warn!(error=%msg, "clipboard auto-sync stopped");
+            crate::ipc::ClipboardStatus {
+                available: false,
+                state: "error".into(),
+                last_item_kind: None,
+                last_error: Some(msg),
+            }
+        }
+    });
+    st.publish();
+}
+
+async fn stop_clipboard_sync(state: Arc<Mutex<State>>) -> Reply {
+    let mut s = state.lock().await;
+    // Invalidate the run before publishing "paused": `abort()` only requests
+    // cancellation and can race a reporter update already queued on this
+    // same lock, so the run id (checked under the lock) is what actually
+    // stops a stale update from overwriting "paused" afterward.
+    s.clipboard_run += 1;
+    if let Some(task) = s.clipboard_task.take() {
+        task.abort();
+    }
+    if let Some(task) = s.clipboard_reporter.take() {
+        task.abort();
+    }
+    if let Some(c) = s.snapshot.clipboard.as_mut() {
+        c.state = "paused".into();
+    }
+    s.publish();
+    ok_reply(&s, "clipboard sync paused", None)
 }
 
 /// Most handlers answer from state they already hold, so a request still
@@ -1328,38 +1487,223 @@ pub async fn ctl(socket: PathBuf, request: Request) -> Result<Reply> {
     .context("ac-dc daemon did not respond")?
 }
 
+/// Stream `DaemonSnapshot` JSON lines to stdout until EOF, BrokenPipe, or signal.
+pub async fn ctl_subscribe(socket: PathBuf) -> Result<()> {
+    let mut stream = UnixStream::connect(&socket)
+        .await
+        .with_context(|| format!("connect ac-dc daemon at {}", socket.display()))?;
+    stream
+        .write_all(serde_json::to_string(&request("subscribe"))?.as_bytes())
+        .await?;
+    stream.write_all(b"\n").await?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    let shutdown = crate::shutdown();
+    tokio::pin!(shutdown);
+    loop {
+        line.clear();
+        tokio::select! {
+            _ = &mut shutdown => break,
+            res = reader.read_line(&mut line) => {
+                match res {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        use std::io::Write;
+                        let mut out = std::io::stdout().lock();
+                        if let Err(e) = out.write_all(line.as_bytes()).and_then(|_| out.flush()) {
+                            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                                break;
+                            }
+                            return Err(e.into());
+                        }
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn default_socket() -> PathBuf {
+    if let Some(runtime_dir) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(runtime_dir).join("ac-dc/control.sock");
+    }
     PathBuf::from(SOCKET)
 }
 
 pub fn request(op: impl Into<String>) -> Request {
     Request {
         op: op.into(),
-        host: None,
-        port: None,
-        name: None,
-        directory: None,
-        files: Vec::new(),
-        links: Vec::new(),
-        seconds: None,
-        ble_wake: None,
-        once: None,
-        contacts_only: None,
+        ..Default::default()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    fn idle_state() -> Arc<Mutex<State>> {
-        Arc::new(Mutex::new(State {
-            phase: "idle".into(),
-            task: None,
-            pending: None,
-            last_error: None,
-            send_progress: None,
-        }))
+    struct MockRadio {
+        stopped: Arc<AtomicBool>,
+        renewed: Arc<AtomicUsize>,
+    }
+
+    impl RadioHandle for MockRadio {
+        fn renew(&mut self) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async move {
+                self.renewed.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })
+        }
+        fn stop(&mut self) -> BoxFuture<'_, ()> {
+            Box::pin(async move {
+                self.stopped.store(true, Ordering::SeqCst);
+            })
+        }
+    }
+
+    struct MockOps {
+        radio_starts: AtomicUsize,
+        radio_stopped: Arc<AtomicBool>,
+        radio_renewed: Arc<AtomicUsize>,
+        airdrop_runs: AtomicUsize,
+        always_secs: u64,
+        trigger_approval: bool,
+        approval_expires_unanswered: bool,
+    }
+
+    impl MockOps {
+        fn new() -> Self {
+            Self {
+                radio_starts: AtomicUsize::new(0),
+                radio_stopped: Arc::new(AtomicBool::new(false)),
+                radio_renewed: Arc::new(AtomicUsize::new(0)),
+                airdrop_runs: AtomicUsize::new(0),
+                always_secs: 2,
+                trigger_approval: false,
+                approval_expires_unanswered: false,
+            }
+        }
+    }
+
+    impl ServiceOps for MockOps {
+        fn start_radio(&self, _seconds: u64) -> BoxFuture<'_, Result<Box<dyn RadioHandle>>> {
+            self.radio_starts.fetch_add(1, Ordering::SeqCst);
+            let stopped = self.radio_stopped.clone();
+            let renewed = self.radio_renewed.clone();
+            Box::pin(
+                async move { Ok(Box::new(MockRadio { stopped, renewed }) as Box<dyn RadioHandle>) },
+            )
+        }
+        fn run_airdrop(&self, cfg: airdrop::Config) -> BoxFuture<'_, Result<()>> {
+            let run_idx = self.airdrop_runs.fetch_add(1, Ordering::SeqCst);
+            let trigger_approval = self.trigger_approval;
+            let approval_expires_unanswered = self.approval_expires_unanswered;
+            Box::pin(async move {
+                if trigger_approval && run_idx == 0 {
+                    if let Some(tx) = cfg.approval {
+                        let (dtx, drx) = tokio::sync::oneshot::channel();
+                        let _ = tx
+                            .send(airdrop::Incoming {
+                                sender: "Test Mac".into(),
+                                items: vec!["photo.jpg".into()],
+                                decision: dtx,
+                            })
+                            .await;
+                        if approval_expires_unanswered {
+                            // Models the sender's own deadline passing with
+                            // no decision ever made: drop `drx` and end this
+                            // cycle without anyone calling `decide()`. The
+                            // short sleep gives `run_receive_loop`'s select!
+                            // a chance to actually process the approval
+                            // message before `receive` resolves; without it,
+                            // tokio's random tie-break between an already-
+                            // ready `receive` and the channel recv can skip
+                            // the approval branch entirely.
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            return Ok(());
+                        }
+                        let accepted = drx.await.unwrap_or(false);
+                        if accepted && cfg.once {
+                            return Ok(());
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                Ok(())
+            })
+        }
+        fn browse_peers<'a>(
+            &'a self,
+            _iface: &'a str,
+            _identity: &'a Path,
+        ) -> BoxFuture<'a, Result<Vec<airdrop::peers::Peer>>> {
+            Box::pin(async move {
+                Ok(vec![airdrop::peers::Peer {
+                    name: "iPhone".into(),
+                    instance: "abc._airdrop._tcp.local.".into(),
+                    address: "[fe80::1]:8770".parse().unwrap(),
+                }])
+            })
+        }
+        fn send_transfer<'a>(
+            &'a self,
+            _host: &'a str,
+            _port: u16,
+            _identity: &'a Path,
+            _name: &'a str,
+            _files: Vec<PathBuf>,
+            _links: Vec<String>,
+            progress: watch::Sender<(u64, u64)>,
+        ) -> BoxFuture<'a, Result<String>> {
+            Box::pin(async move {
+                let _ = progress.send((50, 100));
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = progress.send((100, 100));
+                Ok("iPhone".into())
+            })
+        }
+        fn always_window_seconds(&self) -> u64 {
+            self.always_secs
+        }
+    }
+
+    fn test_state(ops: Arc<dyn ServiceOps>) -> Arc<Mutex<State>> {
+        State::new(
+            ops,
+            DaemonConfig {
+                default_directory: PathBuf::from("/tmp"),
+                identity: PathBuf::from("/tmp"),
+                auto_clipboard: false,
+            },
+        )
+    }
+
+    #[test]
+    fn publish_truncates_a_pending_snapshot_under_the_panel_display_limit() {
+        let state = test_state(Arc::new(MockOps::new()));
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let mut s = state.try_lock().unwrap();
+        s.pending = Some(Pending {
+            id: 1,
+            sender: "Test Mac".into(),
+            items: (0..350).map(|i| "x".repeat(200) + &i.to_string()).collect(),
+            decision: tx,
+        });
+        s.publish();
+        let pending = s.snapshot.pending.as_ref().expect("pending snapshot");
+        assert_eq!(pending.total_items, 350);
+        assert!(
+            pending.items.len() <= MAX_PENDING_ITEMS,
+            "{} items were not truncated",
+            pending.items.len()
+        );
+        let json = serde_json::to_string(&s.snapshot).unwrap();
+        assert!(
+            json.len() < 65536,
+            "snapshot is {} bytes, still over the panel's display limit",
+            json.len()
     }
 
     #[tokio::test]
