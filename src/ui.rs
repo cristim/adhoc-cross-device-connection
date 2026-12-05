@@ -1279,3 +1279,87 @@ mod tests {
                     let snap = serde_json::to_string(&DaemonSnapshot::default()).unwrap();
                     let _ = write.write_all(snap.as_bytes()).await;
                     let _ = write.write_all(b"\n").await;
+                    continue;
+                }
+                let reply = daemon::Reply {
+                    ok: true,
+                    state: "idle".into(),
+                    message: "transfer approved".into(),
+                    data: None,
+                    snapshot: None,
+                };
+                write
+                    .write_all(serde_json::to_string(&reply).unwrap().as_bytes())
+                    .await
+                    .unwrap();
+                write.write_all(b"\n").await.unwrap();
+                return req;
+            }
+        });
+
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events_tx, events_rx) = mpsc::channel();
+        let engine_task = tokio::spawn(engine(actions_rx, events_tx, socket));
+
+        // The card being accepted shows pending id 99; a stale local card id
+        // (3) must not leak into the wire request in its place.
+        actions_tx.send(Action::Approve(3, 99)).unwrap();
+
+        for _ in 0..50 {
+            if let Ok(Event::Status(s)) = events_rx.try_recv() {
+                assert_eq!(s, "transfer approved");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let _ = actions_tx.send(Action::Quit);
+        let _ = engine_task.await;
+        let req = server.await.unwrap();
+
+        assert_eq!(req.op, "approve");
+        assert_eq!(req.id, Some(99));
+    }
+
+    #[tokio::test]
+    async fn daemon_peers_queries_the_control_socket_directly() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let peer = Peer {
+            name: "MacBook".into(),
+            instance: "mac._airdrop._tcp.local.".into(),
+            address: "[fe80::1]:8770".parse().unwrap(),
+        };
+        let expected = peer.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            let mut reader = BufReader::new(read);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let req: daemon::Request = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(req.op, "peers");
+            let reply = daemon::Reply {
+                ok: true,
+                state: "idle".into(),
+                message: "1 recipient(s)".into(),
+                data: Some(serde_json::to_value(vec![peer]).unwrap()),
+                snapshot: None,
+            };
+            write
+                .write_all(serde_json::to_string(&reply).unwrap().as_bytes())
+                .await
+                .unwrap();
+            write.write_all(b"\n").await.unwrap();
+        });
+
+        let peers = daemon_peers(socket).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].name, expected.name);
+        assert_eq!(peers[0].address, expected.address);
+    }
+}
