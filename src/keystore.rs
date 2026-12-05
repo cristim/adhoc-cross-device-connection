@@ -103,6 +103,34 @@ pub fn write_private_atomic(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 pub fn default_keys_path() -> Result<PathBuf> {
+    Ok(default_data_dir()?.join("keys.json"))
+}
+
+pub fn default_rpidentity_path() -> Result<PathBuf> {
+    Ok(default_data_dir()?.join("rpidentity.json"))
+}
+
+/// Resolve an optional CLI path: explicit arg -> XDG data path (if present) ->
+/// legacy CWD path (if present) -> XDG data path.
+pub fn resolve_path(
+    explicit: Option<PathBuf>,
+    xdg_default: impl FnOnce() -> Result<PathBuf>,
+    legacy_cwd: &str,
+) -> Result<PathBuf> {
+    if let Some(p) = explicit {
+        return Ok(p);
+    }
+    let xdg_default = xdg_default()?;
+    if xdg_default.exists() {
+        return Ok(xdg_default);
+    }
+    let legacy = Path::new(legacy_cwd);
+    if legacy.exists() {
+        return Ok(legacy.to_path_buf());
+    }
+    Ok(xdg_default)
+}
+
 impl KeyStore {
     pub fn load(path: &Path) -> Result<Self> {
         let bytes =
@@ -120,7 +148,7 @@ impl KeyStore {
                     })
                 })
                 .collect::<Result<Vec<_>>>()?;
-            return Self::validated(keys);
+            return Self::validated(jf.ids_device_id.filter(|s| !s.trim().is_empty()), keys);
         }
 
         // Fall back to a single raw binary plist keychain item.
@@ -129,10 +157,13 @@ impl KeyStore {
                 plist::Value::Data(d) => d,
                 other => anyhow::bail!("keyData was not binary data: {other:?}"),
             };
-            return Self::validated(vec![HandoffKey {
-                id: item.key_identifier.unwrap_or_default(),
-                key,
-            }]);
+            return Self::validated(
+                None,
+                vec![HandoffKey {
+                    id: item.key_identifier.unwrap_or_default(),
+                    key,
+                }],
+            );
         }
 
         anyhow::bail!(
@@ -141,11 +172,14 @@ impl KeyStore {
         )
     }
 
-    fn validated(keys: Vec<HandoffKey>) -> Result<Self> {
+    fn validated(ids_device_id: Option<String>, keys: Vec<HandoffKey>) -> Result<Self> {
         for k in &keys {
             gcm::validate_key(&k.key).with_context(|| format!("key {:?}", k.id))?;
         }
-        Ok(KeyStore { keys })
+        Ok(KeyStore {
+            ids_device_id,
+            keys,
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -187,5 +221,50 @@ mod tests {
             .expect("20-byte key must be rejected");
         let msg = format!("{err:#}");
         assert!(msg.contains("bad") && msg.contains("got 20"), "{msg}");
+    }
+
+    #[test]
+    fn write_private_atomic_replaces_with_private_mode_and_leaves_no_temp() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub/secret.json");
+        write_private_atomic(&path, b"one").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_private_atomic(&path, b"two").unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"two");
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::read_dir(path.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
+
+    #[test]
+    fn default_data_dir_refuses_shared_tmp_fallback_and_relative_xdg() {
+        use std::ffi::OsStr;
+        assert!(data_dir_from_env(None, None).is_err());
+        assert!(data_dir_from_env(Some(OsStr::new("")), Some(OsStr::new(""))).is_err());
+        assert!(data_dir_from_env(Some(OsStr::new("relative")), None).is_err());
+        assert_eq!(
+            data_dir_from_env(
+                Some(OsStr::new("relative")),
+                Some(OsStr::new("/home/alice"))
+            )
+            .unwrap(),
+            PathBuf::from("/home/alice/.local/share/ac-dc")
+        );
+        assert_eq!(
+            data_dir_from_env(
+                Some(OsStr::new("/var/data")),
+                Some(OsStr::new("/home/alice"))
+            )
+            .unwrap(),
+            PathBuf::from("/var/data/ac-dc")
+        );
     }
 }
