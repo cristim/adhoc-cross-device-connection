@@ -86,3 +86,24 @@ ColumnLayout {
       Layout.preferredWidth: Style.space(72)
       placeholderText: "30"
       text: settings.maxDiskPercentText
+      onTextChanged: settings.maxDiskPercentEdited(text)
+    }
+  }
+
+  Text {
+    visible: settings.validationError.length > 0
+    text: settings.validationError
+    textFormat: Text.PlainText
+    color: Color.urgent
+    wrapMode: Text.WordWrap
+    Layout.fillWidth: true
+    font.family: settings.fontFn(Style.font.caption)
+    font.pixelSize: Style.font.caption
+  }
+
+  Button {
+    Layout.fillWidth: true
+    text: "Save settings"
+    onClicked: settings.saveRequested()
+  }
+}
