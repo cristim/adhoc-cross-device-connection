@@ -1,115 +1,323 @@
-//! Privileged, single-owner Airdrop-compatible protocol service for the Omarchy widget and CLI.
+//! Privileged, single-owner Airdrop-compatible protocol service for the Omarchy widget, GPUI, and CLI.
 use crate::airdrop;
+pub use crate::ipc::{
+    ActiveTransfer, DaemonSnapshot, PeerSummary, PendingTransfer, RadioState, ReceiveMode, Reply,
+    Request, TransferDirection, WindowState,
+};
 use anyhow::{Context, Result};
-use serde::{Deserialize, Serialize};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::{UnixListener, UnixStream},
-    sync::Mutex,
+    sync::{mpsc, watch, Mutex},
 };
 
 /// How long `start_radio` waits for awdlctl to report the radio ready.
 const RADIO_READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long `discover` waits for the peer browse before giving up on it. `browse`
-/// spends its mDNS window, then up to that window again polling awdlctl's
-/// service-record file, then may run the `awdlctl events` fallback for the same
-/// window, so this covers three such windows plus slack.
-const BROWSE_TIMEOUT: Duration = Duration::from_secs(40);
+/// can spend up to 8s mDNS + 5s `own_link_local` probe + 8s initial `/Discover`
+/// probe + 8s firmware polling + 8s `awdlctl events` + 8s fallback `/Discover`
+/// probe (~45.5s worst case), so 52s covers the full chain with slack.
+const BROWSE_TIMEOUT: Duration = Duration::from_secs(52);
+/// Grace period after SIGTERM before SIGKILL when stopping `awdlctl`.
+const RADIO_STOP_GRACE: Duration = Duration::from_secs(1);
+/// Maximum window `awdlctl discoverable --seconds` accepts per lease.
+const MAX_RADIO_WINDOW_SECONDS: u64 = 3600;
 
-/// Wait for the asynchronous AWDL setup before the protocol checks awdl0.
-async fn start_radio(seconds: u64) -> Result<tokio::process::Child> {
-    let mut child = tokio::process::Command::new("/usr/bin/awdlctl")
-        .args(["discoverable", "--seconds", &seconds.to_string()])
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .context("start AWDL radio")?;
-    let deadline = tokio::time::Instant::now() + RADIO_READY_TIMEOUT;
-    loop {
-        if let Some(status) = child.try_wait().context("check awdlctl startup")? {
-            let mut stderr = String::new();
-            if let Some(mut pipe) = child.stderr.take() {
-                use tokio::io::AsyncReadExt;
-                let _ = pipe.read_to_string(&mut stderr).await;
-            }
-            let detail = stderr.trim();
-            anyhow::bail!(
-                "awdlctl exited while starting AWDL radio ({status}){}",
-                if detail.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {detail}")
-                }
-            );
-        }
-        if crate::health::radio()
-            .await
-            .ok()
-            .is_some_and(|r| r["ready"] == true && r["interface"] == "awdl0")
-        {
-            return Ok(child);
-        }
-        if tokio::time::Instant::now() >= deadline {
-            anyhow::bail!("AWDL radio did not become ready within 10 seconds");
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+const SOCKET: &str = "/run/ac-dc/control.sock";
+const ROOT_IDENTITY: &str = "/var/lib/ac-dc/airdrop";
+
+fn default_directory() -> PathBuf {
+    if let Some(dl) = std::env::var_os("XDG_DOWNLOAD_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dl).join("Adhoc");
+    }
+    std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("Downloads/Adhoc")
+}
+
+fn default_identity() -> PathBuf {
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } == 0 {
+        return PathBuf::from(ROOT_IDENTITY);
+    }
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/tmp"))
+                .join(".local/share")
+        });
+    data_home.join("ac-dc/airdrop")
+}
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub trait RadioHandle: Send + Sync {
+    fn renew(&mut self) -> BoxFuture<'_, Result<()>>;
+    fn stop(&mut self) -> BoxFuture<'_, ()>;
+}
+
+pub trait ServiceOps: Send + Sync {
+    fn start_radio(&self, seconds: u64) -> BoxFuture<'_, Result<Box<dyn RadioHandle>>>;
+    /// Broadcast the AirDrop wake beacon for `seconds`; a sleeping iPhone keeps
+    /// AWDL down until it sees one.
+    fn wake(&self, _seconds: u64) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+    fn run_airdrop(&self, cfg: airdrop::Config) -> BoxFuture<'_, Result<()>>;
+    fn browse_peers<'a>(
+        &'a self,
+        iface: &'a str,
+        identity: &'a Path,
+    ) -> BoxFuture<'a, Result<Vec<airdrop::peers::Peer>>>;
+    #[allow(clippy::too_many_arguments)]
+    fn send_transfer<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+        identity: &'a Path,
+        name: &'a str,
+        files: Vec<PathBuf>,
+        links: Vec<String>,
+        progress: watch::Sender<(u64, u64)>,
+    ) -> BoxFuture<'a, Result<String>>;
+    fn always_window_seconds(&self) -> u64 {
+        MAX_RADIO_WINDOW_SECONDS
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-pub struct Request {
-    pub op: String,
-    #[serde(default)]
-    pub host: Option<String>,
-    #[serde(default)]
-    pub port: Option<u16>,
-    #[serde(default)]
-    pub name: Option<String>,
-    #[serde(default)]
-    pub directory: Option<PathBuf>,
-    #[serde(default)]
-    pub files: Vec<PathBuf>,
-    #[serde(default)]
-    pub links: Vec<String>,
-    #[serde(default)]
-    pub seconds: Option<u64>,
-    #[serde(default)]
-    pub ble_wake: Option<bool>,
-    #[serde(default)]
-    pub once: Option<bool>,
-    #[serde(default)]
-    pub contacts_only: Option<bool>,
+struct ChildRadioHandle {
+    child: tokio::process::Child,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Reply {
-    pub ok: bool,
-    pub state: String,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<serde_json::Value>,
+impl RadioHandle for ChildRadioHandle {
+    fn renew(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            #[cfg(unix)]
+            if let Some(pid) = self.child.id() {
+                let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGUSR1) };
+                if rc != 0 {
+                    anyhow::bail!("SIGUSR1 awdlctl: {}", std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn stop(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            #[cfg(unix)]
+            if let Some(pid) = self.child.id() {
+                unsafe {
+                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
+                }
+                if tokio::time::timeout(RADIO_STOP_GRACE, self.child.wait())
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            let _ = self.child.kill().await;
+            let _ = self.child.wait().await;
+        })
+    }
 }
 
-struct State {
-    phase: String,
-    task: Option<tokio::task::JoinHandle<()>>,
-    pending: Option<Pending>,
-    last_error: Option<String>,
-    send_progress: Option<(u64, u64)>,
+struct RemoteRadioHandle {
+    client: crate::radio_daemon::RemoteRadioClient,
+}
+
+impl RadioHandle for RemoteRadioHandle {
+    fn renew(&mut self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(self.client.renew())
+    }
+    fn stop(&mut self) -> BoxFuture<'_, ()> {
+        Box::pin(self.client.stop())
+    }
+}
+
+struct ProdServiceOps;
+
+impl ServiceOps for ProdServiceOps {
+    fn start_radio(&self, seconds: u64) -> BoxFuture<'_, Result<Box<dyn RadioHandle>>> {
+        Box::pin(async move {
+            #[cfg(unix)]
+            if unsafe { libc::geteuid() } != 0 {
+                let client = crate::radio_daemon::RemoteRadioClient::connect_and_start(
+                    Path::new(crate::radio_daemon::DEFAULT_SOCKET),
+                    seconds,
+                )
+                .await?;
+                return Ok(Box::new(RemoteRadioHandle { client }) as Box<dyn RadioHandle>);
+            }
+            let mut child = tokio::process::Command::new("/usr/bin/awdlctl")
+                .args(["discoverable", "--seconds", &seconds.to_string()])
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .context("start AWDL radio")?;
+            let deadline = tokio::time::Instant::now() + RADIO_READY_TIMEOUT;
+            loop {
+                if let Some(status) = child.try_wait().context("check awdlctl startup")? {
+                    let mut stderr = String::new();
+                    if let Some(mut pipe) = child.stderr.take() {
+                        use tokio::io::AsyncReadExt;
+                        let _ = pipe.read_to_string(&mut stderr).await;
+                    }
+                    let detail = stderr.trim();
+                    anyhow::bail!(
+                        "awdlctl exited while starting AWDL radio ({status}){}",
+                        if detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(": {detail}")
+                        }
+                    );
+                }
+                if crate::health::radio()
+                    .await
+                    .ok()
+                    .is_some_and(|r| r["ready"] == true && r["interface"] == "awdl0")
+                {
+                    return Ok(Box::new(ChildRadioHandle { child }) as Box<dyn RadioHandle>);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    let mut handle = ChildRadioHandle { child };
+                    handle.stop().await;
+                    anyhow::bail!("AWDL radio did not become ready within 10 seconds");
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+    }
+
+    fn wake(&self, seconds: u64) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            if let Err(e) =
+                crate::advertise::broadcast(crate::advertise::airdrop_wake(), seconds, 100).await
+            {
+                tracing::warn!(error=%e, "AirDrop wake broadcast failed");
+            }
+        })
+    }
+
+    fn run_airdrop(&self, cfg: airdrop::Config) -> BoxFuture<'_, Result<()>> {
+        Box::pin(airdrop::run(cfg))
+    }
+
+    fn browse_peers<'a>(
+        &'a self,
+        iface: &'a str,
+        identity: &'a Path,
+    ) -> BoxFuture<'a, Result<Vec<airdrop::peers::Peer>>> {
+        Box::pin(airdrop::peers::browse(iface, identity, 8))
+    }
+
+    fn send_transfer<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+        identity: &'a Path,
+        name: &'a str,
+        files: Vec<PathBuf>,
+        links: Vec<String>,
+        progress: watch::Sender<(u64, u64)>,
+    ) -> BoxFuture<'a, Result<String>> {
+        Box::pin(async move {
+            let address = crate::discover::socket_target(host, port).await?;
+            let client = airdrop::send::Client::new(address, identity)?;
+            let receiver = client.discover().await?;
+            client
+                .transfer_with_progress(name, files, links, Some(progress))
+                .await?;
+            Ok(receiver)
+        })
+    }
 }
 
 struct Pending {
+    id: u64,
     sender: String,
     items: Vec<String>,
     decision: tokio::sync::oneshot::Sender<bool>,
 }
 
-const SOCKET: &str = "/run/ac-dc/control.sock";
-const DIRECTORY: &str = "/home/cristi/Downloads/Adhoc";
-// The daemon is root-owned and sandboxed; keep its TLS identity in its own
-// writable state directory instead of trying to chmod a user's home tree.
-const IDENTITY: &str = "/var/lib/ac-dc/airdrop";
+#[derive(Clone)]
+struct DaemonConfig {
+    default_directory: PathBuf,
+    identity: PathBuf,
+    auto_clipboard: bool,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        Self {
+            default_directory: default_directory(),
+            identity: default_identity(),
+            auto_clipboard: false,
+        }
+    }
+}
+
+struct State {
+    receive_task: Option<tokio::task::JoinHandle<()>>,
+    receive_cancel: Option<watch::Sender<bool>>,
+    receive_run: u64,
+    /// Bumped by every Stop. A receive that was admitted and is still running
+    /// its off-lock precheck compares it afterwards and gives up if a Stop
+    /// replied in between, so it cannot start after that Stop.
+    stop_epoch: u64,
+    receive_stopping: bool,
+    send_task: Option<tokio::task::JoinHandle<()>>,
+    send_cancel: Option<watch::Sender<bool>>,
+    send_run: u64,
+    send_stopping: bool,
+    send_progress_task: Option<tokio::task::AbortHandle>,
+    clipboard_task: Option<tokio::task::JoinHandle<()>>,
+    clipboard_reporter: Option<tokio::task::JoinHandle<()>>,
+    /// Identifies the current clipboard-sync run. `abort()` only requests
+    /// cancellation and can race a task already queued on this state's lock,
+    /// so a stale run's update is rejected by comparing against this under
+    /// the same lock, instead of relying on abort alone.
+    clipboard_run: u64,
+    radio_starting: bool,
+    pending: Option<Pending>,
+    next_pending_id: u64,
+    snapshot: DaemonSnapshot,
+    tx: watch::Sender<DaemonSnapshot>,
+    _tx_rx: watch::Receiver<DaemonSnapshot>,
+    radio_ready_tx: watch::Sender<bool>,
+    _radio_ready_rx: watch::Receiver<bool>,
+    ops: Arc<dyn ServiceOps>,
+    cfg: DaemonConfig,
+}
+
+impl State {
+    fn new(ops: Arc<dyn ServiceOps>, cfg: DaemonConfig) -> Arc<Mutex<Self>> {
+        let snapshot = DaemonSnapshot::default();
+        let (tx, _tx_rx) = watch::channel(snapshot.clone());
+        let (radio_ready_tx, _radio_ready_rx) = watch::channel(false);
+        Arc::new(Mutex::new(Self {
+            receive_task: None,
+            receive_cancel: None,
+            receive_run: 0,
+            stop_epoch: 0,
+            receive_stopping: false,
+            send_task: None,
+            send_cancel: None,
 
 pub async fn run(socket: PathBuf) -> Result<()> {
     if let Some(parent) = socket.parent() {
