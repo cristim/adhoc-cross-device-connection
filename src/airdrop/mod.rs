@@ -10,12 +10,12 @@ mod storage;
 use crate::companion_client::{Pasteboard, PasteboardItem};
 use anyhow::{ensure, Context, Result};
 use std::{
-    io::Cursor,
     net::IpAddr,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
+pub use storage::{validate_max_disk_percent, DEFAULT_MAX_DISK_PERCENT};
 use tokio_rustls::{
     rustls::{
         self,
@@ -30,6 +30,11 @@ pub(super) struct IdentityBundle {
     pub cert: CertificateDer<'static>,
     pub key: PrivateKeyDer<'static>,
     pub record: Option<Vec<u8>>,
+    /// The certificate PEM actually loaded: `certificate.pem` once an Apple
+    /// identity is paired, `certificate.self-signed.pem` otherwise. Callers
+    /// that need the raw file (e.g. to preserve a chain) must use this path,
+    /// not guess the Apple-paired name.
+    pub cert_path: PathBuf,
 }
 
 fn load_and_verify_pair(
@@ -82,20 +87,26 @@ fn generate_self_signed(cert_path: &Path, key_path: &Path) -> Result<()> {
         .build(&x.x509v3_context(None, None))?;
     x.append_extension(san)?;
     x.sign(&key, MessageDigest::sha256())?;
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(key_path)?;
-    f.write_all(&key.private_key_to_pem_pkcs8()?)?;
-    f.sync_all()?;
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(cert_path)?;
-    f.write_all(&x.build().to_pem()?)?;
-    f.sync_all()?;
+    let key_pem = key.private_key_to_pem_pkcs8()?;
+    let cert_pem = x.build().to_pem()?;
+    // A half pair would make identity_bundle fail forever, so undo the file this call created.
+    let write_new = |path: &Path, bytes: &[u8]| -> Result<()> {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+            let _ = std::fs::remove_file(path);
+            return Err(e.into());
+        }
+        Ok(())
+    };
+    write_new(key_path, &key_pem)?;
+    if let Err(e) = write_new(cert_path, &cert_pem) {
+        let _ = std::fs::remove_file(key_path);
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -124,7 +135,12 @@ pub(super) fn identity_bundle(dir: &Path) -> Result<IdentityBundle> {
         } else {
             None
         };
-        return Ok(IdentityBundle { cert, key, record });
+        return Ok(IdentityBundle {
+            cert,
+            key,
+            record,
+            cert_path,
+        });
     }
 
     let ss_cert = dir.join("certificate.self-signed.pem");
@@ -142,6 +158,7 @@ pub(super) fn identity_bundle(dir: &Path) -> Result<IdentityBundle> {
         cert,
         key,
         record: None,
+        cert_path: ss_cert,
     })
 }
 
@@ -182,20 +199,6 @@ pub fn service_id(identity_dir: &Path) -> Result<String> {
     let (cert, _) = identity(identity_dir)?;
     use sha2::{Digest, Sha256};
     Ok(hex::encode(&Sha256::digest(cert.as_ref())[..6]))
-}
-pub fn radio_state() -> Option<serde_json::Value> {
-    let v: serde_json::Value =
-        serde_json::from_slice(&std::fs::read("/run/brcmfmac-awdl/discovery.json").ok()?).ok()?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?
-        .as_secs();
-    (v["active"] == true
-        && v["expires_at"].as_u64().is_some_and(|t| t > now)
-        && v["updated_at"]
-            .as_u64()
-            .is_some_and(|t| t <= now && now - t < 15))
-    .then_some(v)
 }
 fn tls(dir: &Path) -> Result<TlsAcceptor> {
     let (cert, key) = identity(dir)?;
@@ -248,16 +251,82 @@ fn board(entries: &[archive::Entry]) -> Pasteboard {
             .collect(),
     }
 }
-async fn deliver(entries: Vec<archive::Entry>, dest: PathBuf, notify: bool) -> Result<()> {
+/// Plist node budget for `/Ask`: a sender may offer 4,096 files at 6 nodes
+/// per file dictionary plus top-level keys.
+const ASK_MAX_NODES: usize = 32_768;
+
+/// Longest link host accepted; keeps scheme plus host inside the shortest
+/// approval-prompt cut (128 characters in the Panel).
+const MAX_LINK_HOST_LEN: usize = 100;
+
+pub fn validate_http_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty()
+            && trimmed.len() <= 4096
+            // Browsers end the authority at '\' for http(s), so the host shown
+            // in the approval prompt would differ from the host that opens.
+            && !trimmed
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace() || c == '\\'),
+        "unsupported link"
+    );
+    let rest = ["https://", "http://"]
+        .iter()
+        .find(|scheme| {
+            trimmed
+                .get(..scheme.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(scheme))
+        })
+        .map(|scheme| &trimmed[scheme.len()..])
+        .context("unsupported link scheme")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = match host_port.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or(""),
+        None => host_port.split(':').next().unwrap_or(""),
+    };
+    ensure!(!host.is_empty(), "link missing host");
+    // The approval prompt cuts the preview from the end; a host longer than
+    // this would lose its decisive trailing labels before the user sees them.
+    ensure!(host.len() <= MAX_LINK_HOST_LEN, "link host too long");
+    Ok(trimmed.to_string())
+}
+
+/// Format an already-validated HTTP(S) URL for the approval prompt so userinfo
+/// credentials are omitted and the destination host appears before any
+/// truncated path/query suffix.
+fn format_link_preview(url: &str) -> String {
+    let sanitized = if let Some((scheme, rest)) = ["https://", "http://"].iter().find_map(|s| {
+        url.get(..s.len())
+            .filter(|p| p.eq_ignore_ascii_case(s))
+            .map(|_| (*s, &url[s.len()..]))
+    }) {
+        let split_at = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let (authority, tail) = rest.split_at(split_at);
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        format!("{scheme}{host_port}{tail}")
+    } else {
+        url.to_string()
+    };
+    sanitized
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(256)
+        .collect()
+}
+
+async fn deliver(
+    entries: Vec<archive::Entry>,
+    dest: PathBuf,
+    notify: bool,
+    copy_to_clipboard: bool,
+) -> Result<()> {
     ensure!(
         !entries.is_empty(),
         "transfer contains no supported regular files"
     );
     let paths = archive::store(&dest, &entries)?;
-    let pb = board(&entries);
-    let copied = match crate::clipboard_out::copy_pasteboard(&pb) {
-        Ok(out) => out.is_some_and(|o| o.spawned),
-        Err(e) => {
             tracing::warn!(error=%e,"files saved but clipboard unavailable");
             false
         }
