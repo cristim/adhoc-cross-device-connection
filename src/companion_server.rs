@@ -758,3 +758,19 @@ mod tests {
             items: vec![PasteboardItem {
                 uti: "public.utf8-plain-text".into(),
                 data: vec![b'a'; MAX_ARCHIVE_PAYLOAD + 1024],
+            }],
+        };
+        let Err(err) = fetch_from_server(move || {
+            let big = big.clone();
+            async move { Ok(big) }
+        })
+        .await
+        else {
+            panic!("an oversized board must be refused");
+        };
+        assert!(
+            format!("{err:#}").contains("Clipboard too large"),
+            "got: {err:#}"
+        );
+    }
+}
