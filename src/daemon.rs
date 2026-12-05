@@ -318,9 +318,117 @@ impl State {
             receive_stopping: false,
             send_task: None,
             send_cancel: None,
+            send_run: 0,
+            send_stopping: false,
+            send_progress_task: None,
+            clipboard_task: None,
+            clipboard_reporter: None,
+            clipboard_run: 0,
+            radio_starting: false,
+            pending: None,
+            // Seed the high bits randomly per daemon instance (within JS's
+            // 53-bit Number.MAX_SAFE_INTEGER) so an approval card from before a
+            // daemon restart cannot match a new transfer's ID after restart.
+            next_pending_id: ((rand::random::<u32>() as u64).max(1)) << 20,
+            snapshot,
+            tx,
+            _tx_rx,
+            radio_ready_tx,
+            _radio_ready_rx,
+            ops,
+            cfg,
+        }))
+    }
+
+    fn alloc_pending_id(&mut self) -> u64 {
+        self.next_pending_id += 1;
+        self.next_pending_id
+    }
+
+    fn recompute_phase(&mut self) {
+        let receiving = self.receive_task.as_ref().is_some_and(|t| !t.is_finished());
+        let sending = self.send_task.as_ref().is_some_and(|t| !t.is_finished());
+        self.snapshot.phase = if sending {
+            "sending"
+        } else if receiving && self.radio_starting {
+            "starting"
+        } else if receiving {
+            "receiving"
+        } else if self.snapshot.last_error.is_some() {
+            "error"
+        } else {
+            "idle"
+        }
+        .into();
+    }
+
+    fn publish(&mut self) {
+        self.recompute_phase();
+        self.snapshot.pending = self.pending.as_ref().map(|p| PendingTransfer {
+            id: p.id,
+            sender: p.sender.clone(),
+            items: truncate_pending_items(&p.items),
+            total_items: p.items.len(),
+        });
+        let _ = self.tx.send(self.snapshot.clone());
+    }
+}
+
+/// Panel.qml drops an entire snapshot line over 65536 chars, so a sender that
+/// lists hundreds of long item names must not blow that budget; the panel
+/// already only displays the first 16 entries anyway.
+const MAX_PENDING_ITEMS: usize = 16;
+const MAX_PENDING_ITEM_CHARS: usize = 128;
+
+fn truncate_pending_items(items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .take(MAX_PENDING_ITEMS)
+        .map(|s| s.chars().take(MAX_PENDING_ITEM_CHARS).collect())
+        .collect()
+}
+
+fn now_ms_plus(seconds: u64) -> Option<u64> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    now.checked_add(Duration::from_secs(seconds))
+        .map(|d| d.as_millis() as u64)
+}
+
+fn ok_reply(state: &State, message: impl Into<String>, data: Option<serde_json::Value>) -> Reply {
+    Reply {
+        ok: true,
+        state: state.snapshot.phase.clone(),
+        message: message.into(),
+        data,
+        snapshot: Some(state.snapshot.clone()),
+    }
+}
+
+fn err_reply(state: &State, message: impl Into<String>) -> Reply {
+    Reply {
+        ok: false,
+        state: state.snapshot.phase.clone(),
+        message: message.into(),
+        data: None,
+        snapshot: Some(state.snapshot.clone()),
+    }
+}
 
 pub async fn run(socket: PathBuf) -> Result<()> {
+    let cfg = DaemonConfig {
+        auto_clipboard: true,
+        ..DaemonConfig::default()
+    };
+    run_with_ops(socket, Arc::new(ProdServiceOps), cfg).await
+}
+
+async fn run_with_ops(socket: PathBuf, ops: Arc<dyn ServiceOps>, cfg: DaemonConfig) -> Result<()> {
+    // A custom `--socket` can point under a directory that already exists
+    // (e.g. `/tmp`) and is shared with every other user and process; only a
+    // directory the daemon itself creates here is ours to lock down.
+    let mut created_parent_dir = false;
     if let Some(parent) = socket.parent() {
+        created_parent_dir = !parent.exists();
         tokio::fs::create_dir_all(parent).await?;
     }
     let _ = tokio::fs::remove_file(&socket).await;
@@ -328,26 +436,39 @@ pub async fn run(socket: PathBuf) -> Result<()> {
         UnixListener::bind(&socket).with_context(|| format!("bind {}", socket.display()))?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o660))?;
-        let raw = std::ffi::CString::new(socket.as_os_str().as_encoded_bytes())?;
-        // The desktop user is granted access through the local administrators
-        // group used by this installation; the daemon itself remains root.
-        let rc = unsafe { libc::chown(raw.as_ptr(), 0, 998) };
-        if rc != 0 {
-            anyhow::bail!(
-                "set daemon socket group: {}",
-                std::io::Error::last_os_error()
-            );
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let is_root = unsafe { libc::geteuid() } == 0;
+        if created_parent_dir {
+            if let Some(parent) = socket.parent() {
+                let dir_mode = if is_root { 0o750 } else { 0o700 };
+                let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(dir_mode));
+            }
+        }
+        let sock_mode = if is_root { 0o660 } else { 0o600 };
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(sock_mode))?;
+        if is_root {
+            let grp = unsafe { libc::getgrnam(c"wheel".as_ptr()) };
+            if !grp.is_null() {
+                let gid = unsafe { (*grp).gr_gid };
+                let meta = std::fs::metadata(&socket)?;
+                if meta.gid() != gid {
+                    let raw = std::ffi::CString::new(socket.as_os_str().as_encoded_bytes())?;
+                    let rc = unsafe { libc::chown(raw.as_ptr(), 0, gid) };
+                    if rc != 0 {
+                        anyhow::bail!(
+                            "set daemon socket group: {}",
+                            std::io::Error::last_os_error()
+                        );
+                    }
+                }
+            }
         }
     }
-    let state = Arc::new(Mutex::new(State {
-        phase: "idle".into(),
-        task: None,
-        pending: None,
-        last_error: None,
-        send_progress: None,
-    }));
+    let auto_clip = cfg.auto_clipboard;
+    let state = State::new(ops, cfg);
+    if auto_clip {
+        spawn_auto_clipboard(state.clone());
+    }
     tracing::info!(path=%socket.display(), "ac-dc daemon listening");
     loop {
         let (stream, _) = listener.accept().await?;
@@ -361,32 +482,30 @@ pub async fn run(socket: PathBuf) -> Result<()> {
     }
 }
 
-fn status_reply(s: &State) -> Reply {
-    let data = if let Some(p) = s.pending.as_ref() {
-        Some(serde_json::json!({"sender": p.sender, "items": p.items}))
-    } else if s.phase == "sending" {
-        s.send_progress
-            .map(|(sent, total)| serde_json::json!({"sent": sent, "total": total}))
-    } else {
-        None
-    };
-    let message = if s.phase == "error" {
-        s.last_error.clone().unwrap_or_else(|| s.phase.clone())
-    } else {
-        s.phase.clone()
-    };
-    Reply {
-        ok: true,
-        state: s.phase.clone(),
-        message,
-        data,
-    }
+/// Starts clipboard sync in the background at daemon startup. Awaiting it
+/// inline would keep the daemon from reaching `accept()` while the credential
+/// lookup touches a slow home directory, leaving Status and Stop unanswered.
+/// The run-id checks inside `start_clipboard_sync` still let a `clipboard_stop`
+/// invalidate a lookup that is in flight.
+fn spawn_auto_clipboard(state: Arc<Mutex<State>>) -> tokio::task::JoinHandle<()> {
+    // Admit at the run current now, before the task is scheduled: a
+    // `clipboard_stop` that is handled first bumps the run and must win.
+    // The lock is free here (no handler runs before accept); `None` only
+    // falls back to reading the run inside the task.
+    let admitted_run = state.try_lock().ok().map(|s| s.clipboard_run);
+    tokio::spawn(async move {
+        let reply = start_clipboard_sync_with(state, admitted_run, || async {}).await;
+        if !reply.ok {
+            tracing::debug!(message = %reply.message, "automatic clipboard start skipped");
+        }
+    })
 }
 
 async fn handle(stream: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
     let (read, mut write) = stream.into_split();
+    let mut reader = BufReader::new(read);
     let mut line = String::new();
-    BufReader::new(read).read_line(&mut line).await?;
+    reader.read_line(&mut line).await?;
     let request: Request = serde_json::from_str(line.trim()).context("invalid daemon request")?;
     tracing::debug!(
         op = %request.op,
@@ -398,23 +517,34 @@ async fn handle(stream: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
         links = request.links.len(),
         "daemon request"
     );
+
+    if request.op == "subscribe" {
+        return handle_subscribe(reader, write, state).await;
+    }
+
     let reply = match request.op.as_str() {
         "status" => {
             let s = state.lock().await;
-            status_reply(&s)
+            let pending = s
+                .pending
+                .as_ref()
+                .map(|p| serde_json::json!({"sender": p.sender, "items": p.items}));
+            ok_reply(&s, s.snapshot.phase.clone(), pending)
         }
         "receive" => start_receive(state.clone(), request).await,
         "stop" => stop(state.clone()).await,
-        "approve" => decide(state.clone(), true).await,
-        "reject" => decide(state.clone(), false).await,
+        "cancel" => cancel_send(state.clone()).await,
+        "approve" => decide(state.clone(), true, request.id).await,
+        "reject" => decide(state.clone(), false, request.id).await,
         "send" => start_send(state.clone(), request).await,
         "peers" => discover(state.clone()).await,
-        _ => Reply {
-            ok: false,
-            state: "idle".into(),
-            message: "unknown operation".into(),
-            data: None,
-        },
+        "clipboard_report" => report_clipboard(state.clone(), request).await,
+        "clipboard_start" => start_clipboard_sync(state.clone()).await,
+        "clipboard_stop" => stop_clipboard_sync(state.clone()).await,
+        _ => {
+            let s = state.lock().await;
+            err_reply(&s, "unknown operation")
+        }
     };
     write
         .write_all(serde_json::to_string(&reply)?.as_bytes())
@@ -423,98 +553,80 @@ async fn handle(stream: UnixStream, state: Arc<Mutex<State>>) -> Result<()> {
     Ok(())
 }
 
-async fn start_receive(state: Arc<Mutex<State>>, request: Request) -> Reply {
-    start_receive_with_identity(state, request, std::path::Path::new(IDENTITY)).await
-}
-
-async fn start_receive_with_identity(
+async fn handle_subscribe(
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut write: tokio::net::unix::OwnedWriteHalf,
     state: Arc<Mutex<State>>,
-    request: Request,
-    identity_dir: &std::path::Path,
-) -> Reply {
-    let directory = request
-        .directory
-        .unwrap_or_else(|| PathBuf::from(DIRECTORY));
-    let name = request.name.unwrap_or_else(|| "Omarchy".into());
-    let seconds = request.seconds.unwrap_or(600);
-    let ble_wake = request.ble_wake.unwrap_or(true);
-    let once = request.once.unwrap_or(false);
-    let contacts_only = request.contacts_only.unwrap_or(false);
-    let visibility = if contacts_only {
-        airdrop::VisibilityMode::ContactsOnly
-    } else {
-        airdrop::VisibilityMode::Everyone
+) -> Result<()> {
+    let mut rx = {
+        let s = state.lock().await;
+        s.tx.subscribe()
     };
-    let mut s = state.lock().await;
-    if !airdrop::RECEIVE_SECONDS.contains(&seconds) {
-        return Reply {
-            ok: false,
-            state: s.phase.clone(),
-            message: airdrop::receive_seconds_error(),
-            data: None,
-        };
-    }
-    if contacts_only {
-        match airdrop::has_apple_record(identity_dir) {
-            Ok(true) => {}
-            Ok(false) => {
-                return Reply {
-                    ok: false,
-                    state: s.phase.clone(),
-                    message:
-                        "Contacts Only mode requires validation_record.cms in identity directory"
-                            .into(),
-                    data: None,
-                };
+    let initial = rx.borrow_and_update().clone();
+    write
+        .write_all(serde_json::to_string(&initial)?.as_bytes())
+        .await?;
+    write.write_all(b"\n").await?;
+
+    let mut eof_buf = String::new();
+    loop {
+        tokio::select! {
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                let snap = rx.borrow_and_update().clone();
+                if write.write_all(serde_json::to_string(&snap)?.as_bytes()).await.is_err()
+                    || write.write_all(b"\n").await.is_err()
+                {
+                    break;
+                }
             }
-            Err(e) => {
-                return Reply {
-                    ok: false,
-                    state: s.phase.clone(),
-                    message: format!("invalid identity for Contacts Only: {e:#}"),
-                    data: None,
-                };
+            read_res = reader.read_line(&mut eof_buf) => {
+                match read_res {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => eof_buf.clear(),
+                }
             }
         }
     }
-    if s.task.as_ref().is_some_and(|t| !t.is_finished()) {
-        return Reply {
-            ok: true,
-            state: s.phase.clone(),
-            message: "already receiving".into(),
-            data: None,
-        };
+    Ok(())
+}
+
+fn resolve_receive_mode(request: &Request) -> ReceiveMode {
+    if let Some(mode) = request.mode {
+        return mode;
     }
-    s.phase = "starting".into();
-    s.last_error = None;
-    s.send_progress = None;
-    let task_state = state.clone();
-    s.task = Some(tokio::spawn(async move {
-        let result = async {
-            let mut radio = start_radio(seconds).await?;
-            {
-                task_state.lock().await.phase = "receiving".into();
-            }
-            let (approval_tx, mut approval_rx) = tokio::sync::mpsc::channel(8);
-            let receive = airdrop::run(airdrop::Config {
-                radio_managed: true,
-                ble_wake,
-                approval: Some(approval_tx),
-                iface: "awdl0".into(),
-                directory,
-                identity: PathBuf::from(IDENTITY),
-                name,
-                port: 8771,
-                seconds,
-                once,
-                notify: true,
-                open_destination: false,
-                visibility,
-            });
-            tokio::pin!(receive);
-            let result = loop {
-                tokio::select! {
-                    result = &mut receive => break result,
+    if request.once == Some(true) {
+        ReceiveMode::Once
+    } else {
+        ReceiveMode::Timed
+    }
+}
+
+async fn start_receive(state: Arc<Mutex<State>>, request: Request) -> Reply {
+    start_receive_with(state, request, || async {}).await
+}
+
+/// `between` runs after the off-lock precheck and before the state lock is
+/// retaken; tests use it to land a Stop in that window.
+async fn start_receive_with<F, Fut>(state: Arc<Mutex<State>>, request: Request, between: F) -> Reply
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let mode = resolve_receive_mode(&request);
+    let seconds = request.seconds.unwrap_or(600);
+    let ble_wake = request.ble_wake.unwrap_or(true);
+    let contacts_only = request.contacts_only.unwrap_or(false);
+    let max_disk_percent = request
+        .max_disk_percent
+        .unwrap_or(airdrop::DEFAULT_MAX_DISK_PERCENT);
+    let copy_to_clipboard = request.copy_to_clipboard.unwrap_or(true);
+    let (identity, admitted_epoch) = {
+        let s = state.lock().await;
+        (s.cfg.identity.clone(), s.stop_epoch)
+    };
                     Some(incoming) = approval_rx.recv() => {
                         let mut s = task_state.lock().await;
                         s.pending = Some(Pending { sender: incoming.sender, items: incoming.items, decision: incoming.decision });
