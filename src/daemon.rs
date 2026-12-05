@@ -627,60 +627,368 @@ where
         let s = state.lock().await;
         (s.cfg.identity.clone(), s.stop_epoch)
     };
-                    Some(incoming) = approval_rx.recv() => {
-                        let mut s = task_state.lock().await;
-                        s.pending = Some(Pending { sender: incoming.sender, items: incoming.items, decision: incoming.decision });
+    // The identity and contacts reads touch the user's home directory, so they
+    // run off the async executor and outside the State lock; a slow disk must
+    // not stall status, stop and cancel. The state rechecks below still run
+    // under the lock before a window is installed.
+    let precheck = tokio::task::spawn_blocking({
+        let identity = identity.clone();
+        move || -> Result<(), String> {
+            airdrop::validate_max_disk_percent(max_disk_percent).map_err(|e| format!("{e:#}"))?;
+            if contacts_only {
+                match airdrop::has_apple_record(&identity) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return Err(
+                            "Contacts Only mode requires validation_record.cms in identity directory"
+                                .into(),
+                        );
                     }
+                    Err(e) => return Err(format!("check Apple identity: {e:#}")),
                 }
+                match crate::contacts::default_path()
+                    .and_then(|p| crate::contacts::TrustedSenders::load(&p))
+                {
+                    Ok(senders) if !senders.is_empty() => {}
+                    Ok(_) => {
+                        return Err(
+                            "Contacts Only mode requires at least one trusted sender (ac-dc contacts add <email-or-phone>)"
+                                .into(),
+                        );
+                    }
+                    Err(e) => return Err(format!("load trusted contacts: {e:#}")),
+                }
+            }
+            Ok(())
+        }
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("receive precheck failed: {e}")));
+    between().await;
+    let mut s = state.lock().await;
+    if let Err(message) = precheck {
+        return err_reply(&s, message);
+    }
+    if s.stop_epoch != admitted_epoch {
+        return err_reply(&s, "receive was stopped before it started; retry");
+    }
+    let directory = request
+        .directory
+        .unwrap_or_else(|| s.cfg.default_directory.clone());
+    let name = request.name.unwrap_or_else(|| "Omarchy".into());
+    if mode != ReceiveMode::Always && !airdrop::RECEIVE_SECONDS.contains(&seconds) {
+        return err_reply(&s, airdrop::receive_seconds_error());
+    }
+    if s.receive_stopping {
+        return err_reply(&s, "receive window is stopping; retry shortly");
+    }
+    if s.receive_task.as_ref().is_some_and(|t| !t.is_finished()) {
+        return ok_reply(&s, "already receiving", None);
+    }
+
+    s.radio_starting = true;
+    let _ = s.radio_ready_tx.send(false);
+    s.snapshot.contacts_only = contacts_only;
+    s.snapshot.last_error = None;
+    s.snapshot.radio = RadioState {
+        ready: false,
+        visible: None,
+        reason: None,
+    };
+    s.snapshot.window = Some(match mode {
+        ReceiveMode::Timed => WindowState {
+            mode,
+            remaining_seconds: Some(seconds),
+            expires_at_ms: now_ms_plus(seconds),
+        },
+        ReceiveMode::Once | ReceiveMode::Always => WindowState {
+            mode,
+            remaining_seconds: None,
+            expires_at_ms: None,
+        },
+    });
+
+    let ops = s.ops.clone();
+    let task_state = state.clone();
+    s.receive_run += 1;
+    let my_run = s.receive_run;
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    s.receive_cancel = Some(cancel_tx);
+    s.receive_task = Some(tokio::spawn(async move {
+        let lease_seconds = if mode == ReceiveMode::Always {
+            ops.always_window_seconds()
+        } else {
+            seconds
+        };
+        let result = async {
+            let mut radio = tokio::select! {
+                _ = wait_cancelled(&mut cancel_rx) => return Ok(()),
+                res = ops.start_radio(lease_seconds) => res?,
             };
-            let _ = radio.kill().await;
-            result
+            if *cancel_rx.borrow() {
+                radio.stop().await;
+                return Ok(());
+            }
+            {
+                let mut st = task_state.lock().await;
+                if st.receive_run != my_run {
+                    drop(st);
+                    radio.stop().await;
+                    return Ok(());
+                }
+                st.radio_starting = false;
+                st.snapshot.radio = RadioState {
+                    ready: true,
+                    visible: Some(true),
+                    reason: None,
+                };
+                let _ = st.radio_ready_tx.send(true);
+                st.publish();
+            }
+
+            let run_result = run_receive_loop(
+                &*ops,
+                &mut *radio,
+                task_state.clone(),
+                my_run,
+                &mut cancel_rx,
+                mode,
+                lease_seconds,
+                ble_wake,
+                contacts_only,
+                max_disk_percent,
+                copy_to_clipboard,
+                directory,
+                identity,
+                name,
+            )
+            .await;
+
+            radio.stop().await;
+            run_result
         }
         .await;
-        let mut s = task_state.lock().await;
-        s.phase = if result.is_ok() { "idle" } else { "error" }.into();
-        s.task = None;
-        if let Err(e) = result {
-            tracing::error!(error=%e, "Airdrop-compatible receiver stopped");
-            s.last_error = Some(format!("{e:#}"));
+
+        let mut st = task_state.lock().await;
+        if st.receive_run != my_run {
+            return;
         }
+        st.radio_starting = false;
+        let _ = st.radio_ready_tx.send(false);
+        st.pending = None;
+        st.receive_task = None;
+        st.receive_cancel = None;
+        st.snapshot.contacts_only = false;
+        st.snapshot.window = None;
+        st.snapshot.radio = RadioState {
+            ready: false,
+            visible: None,
+            reason: result.as_ref().err().map(|e| format!("{e:#}")),
+        };
+        if let Err(e) = result {
+            let msg = format!("{e:#}");
+            tracing::error!(error=%msg, "Airdrop-compatible receiver stopped");
+            st.snapshot.last_error = Some(msg);
+        }
+        st.publish();
     }));
-    Reply {
-        ok: true,
-        state: s.phase.clone(),
-        message: "receive window starting".into(),
-        data: None,
+
+    s.publish();
+    ok_reply(&s, "receive window starting", None)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_receive_loop(
+    ops: &dyn ServiceOps,
+    radio: &mut dyn RadioHandle,
+    task_state: Arc<Mutex<State>>,
+    my_run: u64,
+    cancel_rx: &mut watch::Receiver<bool>,
+    mode: ReceiveMode,
+    lease_seconds: u64,
+    ble_wake: bool,
+    contacts_only: bool,
+    max_disk_percent: u8,
+    copy_to_clipboard: bool,
+    directory: PathBuf,
+    identity: PathBuf,
+    name: String,
+) -> Result<()> {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick.tick().await;
+
+    loop {
+        if *cancel_rx.borrow() {
+            return Ok(());
+        }
+        let (approval_tx, mut approval_rx) = mpsc::channel(8);
+        let receive = ops.run_airdrop(airdrop::Config {
+            radio_managed: true,
+            ble_wake,
+            approval: Some(approval_tx),
+            iface: "awdl0".into(),
+            directory: directory.clone(),
+            identity: identity.clone(),
+            name: name.clone(),
+            port: 8771,
+            seconds: lease_seconds,
+            once: mode == ReceiveMode::Once,
+            notify: true,
+            open_destination: false,
+            visibility: if contacts_only {
+                airdrop::VisibilityMode::ContactsOnly
+            } else {
+                airdrop::VisibilityMode::Everyone
+            },
+            max_disk_percent,
+            copy_to_clipboard,
+        });
+        tokio::pin!(receive);
+
+        let iter_res = loop {
+            tokio::select! {
+                _ = wait_cancelled(cancel_rx) => return Ok(()),
+                result = &mut receive => break result,
+                Some(incoming) = approval_rx.recv() => {
+                    let mut st = task_state.lock().await;
+                    if st.receive_run != my_run {
+                        return Ok(());
+                    }
+                    let id = st.alloc_pending_id();
+                    st.pending = Some(Pending {
+                        id,
+                        sender: incoming.sender,
+                        items: incoming.items,
+                        decision: incoming.decision,
+                    });
+                    st.publish();
+                }
+                _ = tick.tick(), if mode == ReceiveMode::Timed => {
+                    let mut st = task_state.lock().await;
+                    if st.receive_run != my_run {
+                        return Ok(());
+                    }
+                    if let Some(w) = st.snapshot.window.as_mut() {
+                        if let Some(rem) = w.remaining_seconds.as_mut() {
+                            *rem = rem.saturating_sub(1);
+                        }
+                    }
+                    st.publish();
+                }
+            }
+        };
+
+        // Whatever ended this cycle (the sender's own deadline passing with
+        // no decision, the transfer completing, or an error), any approval
+        // card shown for it is no longer actionable; the UI must stop
+        // offering an action that cannot succeed.
+        {
+            let mut st = task_state.lock().await;
+            if st.receive_run != my_run {
+                return Ok(());
+            }
+            if st.pending.is_some() {
+                st.pending = None;
+                st.publish();
+            }
+        }
+
+        iter_res?;
+        if mode != ReceiveMode::Always {
+            return Ok(());
+        }
+        tokio::select! {
+            _ = wait_cancelled(cancel_rx) => return Ok(()),
+            res = radio.renew() => res?,
+        }
     }
 }
+
+async fn wait_cancelled(rx: &mut watch::Receiver<bool>) {
+    while !*rx.borrow_and_update() {
+        if rx.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Bounded teardown wait so `radio.stop().await` finishes before replying
+/// without exceeding `CTL_TIMEOUT` (5s).
+const TEARDOWN_WAIT: Duration = Duration::from_secs(3);
 
 async fn stop(state: Arc<Mutex<State>>) -> Reply {
-    let mut s = state.lock().await;
-    if let Some(task) = s.task.take() {
+    let (cancel, task) = {
+        let mut s = state.lock().await;
+        s.stop_epoch += 1;
+        s.receive_run += 1;
+        let cancel = s.receive_cancel.take();
+        let task = s.receive_task.take();
+        s.radio_starting = false;
+        let _ = s.radio_ready_tx.send(false);
+        s.pending = None;
+        let Some(task) = task else {
+            // Complete idle cleanup under the first lock so a queued `receive`
+            // cannot start in between and have its state wiped afterwards.
+            s.snapshot.contacts_only = false;
+            s.snapshot.window = None;
+            s.snapshot.last_error = None;
+            s.snapshot.radio = RadioState {
+                ready: false,
+                visible: None,
+                reason: None,
+            };
+            s.publish();
+            return ok_reply(&s, "stopped", None);
+        };
+        s.receive_stopping = true;
+        (cancel, task)
+    };
+    if let Some(cancel) = cancel {
+        let _ = cancel.send(true);
+    }
+    let mut task = task;
+    if tokio::time::timeout(TEARDOWN_WAIT, &mut task)
+        .await
+        .is_err()
+    {
         task.abort();
+        let _ = task.await;
     }
-    s.phase = "idle".into();
+    let mut s = state.lock().await;
+    s.receive_stopping = false;
     s.pending = None;
-    s.last_error = None;
-    s.send_progress = None;
-    Reply {
-        ok: true,
-        state: "idle".into(),
-        message: "stopped".into(),
-        data: None,
-    }
+    s.snapshot.contacts_only = false;
+    s.snapshot.window = None;
+    s.snapshot.last_error = None;
+    s.snapshot.radio = RadioState {
+        ready: false,
+        visible: None,
+        reason: None,
+    };
+    s.publish();
+    ok_reply(&s, "stopped", None)
 }
 
-async fn decide(state: Arc<Mutex<State>>, accepted: bool) -> Reply {
-    let mut s = state.lock().await;
-    let Some(pending) = s.pending.take() else {
-        return Reply {
-            ok: false,
-            state: s.phase.clone(),
-            message: "no transfer is waiting for approval".into(),
-            data: None,
+async fn cancel_send(state: Arc<Mutex<State>>) -> Reply {
+    let (cancel, task) = {
+        let mut s = state.lock().await;
+        s.send_run += 1;
+        let cancel = s.send_cancel.take();
+        let task = s.send_task.take();
+        if let Some(progress) = s.send_progress_task.take() {
+            progress.abort();
+        }
+        let Some(task) = task else {
+            // Complete idle cleanup under the first lock so a queued `send`
+            // cannot start in between and lose its `active_transfer`.
+            s.snapshot.active_transfer = None;
+            s.publish();
+            return ok_reply(&s, "send cancelled", None);
         };
+        s.send_stopping = true;
+        (cancel, task)
     };
-    let _ = pending.decision.send(accepted);
     Reply {
         ok: true,
         state: s.phase.clone(),
