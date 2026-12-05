@@ -602,3 +602,105 @@ Panel {
           activeTransfer: root.activeTransfer
           fontFn: root.font
           onRefreshPeers: root.findPeers()
+          onSelectPeer: function(idx) { root.selectedPeer = idx }
+          onFilesDropped: function(urls) {
+            var next = root.selectedFiles.slice()
+            for (var i = 0; i < urls.length; i++) {
+              var raw = String(urls[i])
+              if (raw.indexOf("file://") !== 0) continue
+              var p
+              try {
+                p = decodeURIComponent(raw.substring(7))
+              } catch (e) {
+                continue
+              }
+              if (p.length > 0 && next.indexOf(p) < 0) next.push(p)
+            }
+            root.selectedFiles = next
+          }
+          onClearFiles: root.selectedFiles = []
+          onLinkEdited: function(t) { root.linkText = t }
+          onSendRequested: root.sendFiles()
+          onCancelRequested: root.runCtl(["cancel"])
+          onOpenFullUi: { if (!fullUiProc.running) fullUiProc.running = true }
+        }
+
+        RowLayout {
+          visible: root.clipboardState !== null
+          Layout.fillWidth: true
+          spacing: Style.space(6)
+          Text {
+            text: "Clipboard"
+            textFormat: Text.PlainText
+            color: Color.foreground
+            font.family: root.font(Style.font.caption)
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+          Text {
+            Layout.fillWidth: true
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            color: (root.clipboardState && root.clipboardState.last_error)
+              ? Color.urgent
+              : Qt.rgba(1, 1, 1, 0.65)
+            font.family: root.font(Style.font.caption)
+            font.pixelSize: Style.font.caption
+            text: {
+              if (!root.clipboardState) return ""
+              var s = root.sanitizeText(root.clipboardState.state || "idle", 32)
+              if (root.clipboardState.last_item_kind) {
+                return s + " · " + root.sanitizeText(root.clipboardState.last_item_kind, 48)
+              }
+              if (root.clipboardState.last_error) {
+                return s + " · " + root.sanitizeText(root.clipboardState.last_error, 64)
+              }
+              return s
+            }
+          }
+          Button {
+            visible: root.clipboardState !== null && root.clipboardState.state !== "unpaired"
+            text: root.clipboardPaused() ? "Start" : "Pause"
+            onClicked: root.runCtl([root.clipboardPaused() ? "clipboard_start" : "clipboard_stop"])
+          }
+        }
+
+        RowLayout {
+          visible: root.settingsOpen
+          Layout.fillWidth: true
+          spacing: Style.space(6)
+          Text {
+            Layout.fillWidth: true
+            textFormat: Text.PlainText
+            elide: Text.ElideRight
+            color: Qt.rgba(1, 1, 1, 0.65)
+            font.family: root.font(Style.font.caption)
+            font.pixelSize: Style.font.caption
+            text: "Receive folder: " + root.resolveDir(root.receivePath)
+          }
+          Button {
+            text: "Open folder"
+            onClicked: root.openReceiveFolder()
+          }
+        }
+
+        SettingsSection {
+          visible: root.settingsOpen
+          deviceName: root.transferName
+          receiveDir: root.receivePath
+          bleWake: root.bleWake
+          copyToClipboard: root.copyToClipboard
+          maxDiskPercentText: root.maxDiskPercentText
+          validationError: root.settingsError
+          fontFn: root.font
+          onNameEdited: function(v) { root.transferName = v }
+          onDirEdited: function(v) { root.receivePath = v }
+          onBleWakeToggled: function(v) { root.bleWake = v }
+          onCopyToClipboardToggled: function(v) { root.copyToClipboard = v }
+          onMaxDiskPercentEdited: function(v) { root.maxDiskPercentText = v }
+          onSaveRequested: root.saveSettings()
+        }
+      }
+    }
+  }
+}
