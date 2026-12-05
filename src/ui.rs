@@ -323,21 +323,44 @@ async fn engine(
                 }
             },
             Action::Send(peer, p, files, links) => {
-                            _=interval.tick()=>{let(sent,total)=*progress.borrow_and_update();if total>0{let _=ev.send(Event::Status(if sent==0 {format!("Waiting for {} to accept…",peer.name)}else if sent==total {format!("Upload sent to {}; waiting for confirmation…",peer.name)}else{format!("Sending to {}: {:.1} / {:.1} MiB ({}%)",peer.name,sent as f64/1048576.0,total as f64/1048576.0,sent*100/total)}));}}
-                        }}
+                let host = match peer.address {
+                    std::net::SocketAddr::V6(v6) if v6.scope_id() != 0 => {
+                        format!("{}%{}", v6.ip(), v6.scope_id())
                     }
-                    .await;
-                    let _ = ev.send(Event::Status(match result {
-                        Ok(()) => format!("Transfer delivered to {}", peer.name),
-                        Err(e) => format!("Transfer failed: {e:#}"),
-                    }));
-                }));
+                    other => other.ip().to_string(),
+                };
+                let result = daemon::ctl(
+                    socket.clone(),
+                    daemon::Request {
+                        op: "send".into(),
+                        host: Some(host),
+                        port: Some(peer.address.port()),
+                        name: Some(p.name),
+                        files,
+                        links,
+                        ..Default::default()
+                    },
+                )
+                .await;
+                // Accepted sends report progress and terminal outcomes via the
+                // subscribe stream so a late `send started` reply cannot
+                // overwrite an already-delivered failure snapshot.
+                match result {
+                    Ok(reply) if reply.ok => {}
+                    Ok(reply) => {
+                        let _ = events
+                            .send(Event::Status(format!("Transfer failed: {}", reply.message)));
+                    }
+                    Err(e) => {
+                        let _ = events.send(Event::Status(format!(
+                            "Could not reach the ac-dc daemon: {e:#}"
+                        )));
+                    }
+                }
             }
         }
     }
-    for h in transfers {
-        h.abort();
-    }
+    sub_task.abort();
     if let Some(h) = browsing {
         h.abort();
     }
@@ -345,6 +368,9 @@ async fn engine(
 
 struct IncomingCard {
     id: usize,
+    /// The daemon's pending-transfer id this card is showing, so approve/
+    /// reject can be bound to the transfer actually displayed.
+    pending_id: u64,
     label: String,
 }
 
@@ -424,12 +450,20 @@ impl AcDcApp {
                                         this.peer_selected = 0;
                                         this.peer_drop_open = false;
                                     }
-                                    Event::Incoming(sender, items) => {
+                                    Event::Incoming(sender, items, total_items, pending_id) => {
+                                        this.incoming.clear();
                                         this.incoming_counter += 1;
+                                        let more = total_items.saturating_sub(items.len());
+                                        let suffix = if more > 0 {
+                                            format!("\n… and {more} more")
+                                        } else {
+                                            String::new()
+                                        };
                                         this.incoming.push(IncomingCard {
                                             id: this.incoming_counter,
+                                            pending_id,
                                             label: format!(
-                                                "{sender} wants to share:\n{}",
+                                                "{sender} wants to share:\n{}{suffix}",
                                                 items.join("\n")
                                             ),
                                         });
@@ -632,10 +666,10 @@ impl Render for AcDcApp {
             let actions = self.actions_tx.clone();
             Rc::new(move |id: usize, cx: &mut App| {
                 if let Some(view) = weak.upgrade() {
-                    view.update(cx, |this, cx| {
-                        let _ = actions.send(Action::Approve(id));
-                        this.incoming.retain(|card| card.id != id);
-                        cx.notify();
+                    view.update(cx, |this, _cx| {
+                        if let Some(card) = this.incoming.iter().find(|c| c.id == id) {
+                            let _ = actions.send(Action::Approve(id, card.pending_id));
+                        }
                     });
                 }
             })
@@ -645,10 +679,10 @@ impl Render for AcDcApp {
             let actions = self.actions_tx.clone();
             Rc::new(move |id: usize, cx: &mut App| {
                 if let Some(view) = weak.upgrade() {
-                    view.update(cx, |this, cx| {
-                        let _ = actions.send(Action::Decline(id));
-                        this.incoming.retain(|card| card.id != id);
-                        cx.notify();
+                    view.update(cx, |this, _cx| {
+                        if let Some(card) = this.incoming.iter().find(|c| c.id == id) {
+                            let _ = actions.send(Action::Decline(id, card.pending_id));
+                        }
                     });
                 }
             })
@@ -734,15 +768,15 @@ impl Render for AcDcApp {
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(rgb(0x666666))
+                        .text_sm()
+                        .text_color(rgb(0x444444))
                         .child("Device name"),
                 )
                 .child(self.name.clone())
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(rgb(0x666666))
+                        .text_sm()
+                        .text_color(rgb(0x444444))
                         .child("Receive folder"),
                 )
                 .child(self.directory.clone())
@@ -902,7 +936,7 @@ pub fn run() -> Result<()> {
         .unwrap_or_default();
     let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
     let (events_tx, events_rx) = mpsc::channel();
-    let worker = runtime.spawn(engine(actions_rx, events_tx));
+    let worker = runtime.spawn(engine(actions_rx, events_tx, daemon::default_socket()));
 
     let shutdown = actions_tx.clone();
     let final_shutdown = shutdown.clone();
@@ -949,9 +983,299 @@ pub fn run() -> Result<()> {
         .unwrap();
     });
 
-    // The window has closed. Tell the engine to tear down and join it so radio
-    // cleanup and pkexec stops complete before the runtime is dropped.
+    // The window has closed. Tell the engine to tear down local tasks and join it
+    // without stopping an active daemon receive window.
     let _ = final_shutdown.send(Action::Quit);
     runtime.block_on(worker)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::{ActiveTransfer, PendingTransfer, RadioState, TransferDirection, WindowState};
+
+    #[test]
+    fn apply_snapshot_emits_radio_and_pending_transitions() {
+        let (tx, rx) = mpsc::channel();
+        let mut last_pending = None;
+        let mut last_active_send = false;
+        let snap = DaemonSnapshot {
+            phase: "receiving".into(),
+            window: Some(WindowState {
+                mode: ReceiveMode::Timed,
+                remaining_seconds: Some(125),
+                expires_at_ms: None,
+            }),
+            radio: RadioState {
+                ready: true,
+                visible: Some(true),
+                reason: None,
+            },
+            pending: Some(PendingTransfer {
+                id: 1,
+                sender: "Test Mac".into(),
+                items: vec!["photo.jpg".into()],
+                total_items: 1,
+            }),
+            ..Default::default()
+        };
+        let mut last_send_succeeded = None;
+        apply_snapshot(
+            &snap,
+            &mut last_pending,
+            &mut last_active_send,
+            &mut last_send_succeeded,
+            &tx,
+        );
+        let events: Vec<Event> = rx.try_iter().collect();
+        assert!(matches!(&events[0], Event::Radio(s) if s == "Radio: 2:05 remaining · visible"));
+        assert!(
+            matches!(&events[1], Event::Incoming(s, items, total, id) if s == "Test Mac" && items == &vec!["photo.jpg".to_string()] && *total == 1 && *id == 1)
+        );
+
+        let cleared = DaemonSnapshot::default();
+        apply_snapshot(
+            &cleared,
+            &mut last_pending,
+            &mut last_active_send,
+            &mut last_send_succeeded,
+            &tx,
+        );
+        let events2: Vec<Event> = rx.try_iter().collect();
+        assert!(matches!(&events2[0], Event::Radio(s) if s == "Radio window closed"));
+        assert!(matches!(&events2[1], Event::IncomingAllCleared));
+    }
+
+    #[test]
+    fn apply_snapshot_announces_completion_only_when_daemon_confirms_send_succeeded() {
+        let (tx, rx) = mpsc::channel();
+        let mut last_pending = None;
+        let mut last_active_send = false;
+        let mut last_send_succeeded = None;
+        let sending = DaemonSnapshot {
+            phase: "sending".into(),
+            active_transfer: Some(ActiveTransfer {
+                direction: TransferDirection::Send,
+                target: "iPhone".into(),
+                sent_bytes: 100,
+                total_bytes: Some(100),
+            }),
+            ..Default::default()
+        };
+        apply_snapshot(
+            &sending,
+            &mut last_pending,
+            &mut last_active_send,
+            &mut last_send_succeeded,
+            &tx,
+        );
+        let _: Vec<Event> = rx.try_iter().collect();
+        assert!(last_active_send, "active send was not tracked");
+
+        let done = DaemonSnapshot {
+            last_send_succeeded: 1,
+            ..Default::default()
+        };
+        apply_snapshot(
+            &done,
+            &mut last_pending,
+            &mut last_active_send,
+            &mut last_send_succeeded,
+            &tx,
+        );
+        let events: Vec<Event> = rx.try_iter().collect();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Status(s) if s == "Send finished")),
+            "no completion status emitted once the daemon confirmed completion"
+        );
+        assert!(!last_active_send);
+    }
+
+    #[test]
+    fn apply_snapshot_does_not_announce_finished_when_send_is_cancelled() {
+        let (tx, rx) = mpsc::channel();
+        let mut last_pending = None;
+        let mut last_active_send = false;
+        let mut last_send_succeeded = None;
+        let sending = DaemonSnapshot {
+            phase: "sending".into(),
+            active_transfer: Some(ActiveTransfer {
+                direction: TransferDirection::Send,
+                target: "iPhone".into(),
+                sent_bytes: 100,
+                total_bytes: Some(100),
+            }),
+            ..Default::default()
+        };
+        apply_snapshot(
+            &sending,
+            &mut last_pending,
+            &mut last_active_send,
+            &mut last_send_succeeded,
+            &tx,
+        );
+        let _: Vec<Event> = rx.try_iter().collect();
+
+        // A cancelled send clears active_transfer without incrementing last_send_succeeded.
+        let cancelled = DaemonSnapshot::default();
+        apply_snapshot(
+            &cancelled,
+            &mut last_pending,
+            &mut last_active_send,
+            &mut last_send_succeeded,
+            &tx,
+        );
+        let events: Vec<Event> = rx.try_iter().collect();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::Status(s) if s == "Send finished")),
+            "a cancelled send must not be announced as finished"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::Status(s) if s == "Send cancelled")),
+            "a cancelled send must clear the active sending status"
+        );
+    }
+
+    #[tokio::test]
+    async fn approve_failure_keeps_the_incoming_card() {
+        // No socket listens here, so every daemon::ctl call fails the way an
+        // unreachable daemon would; a per-test tempdir avoids touching the
+        // process-global XDG_RUNTIME_DIR, which other tests read concurrently.
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events_tx, events_rx) = mpsc::channel();
+        let engine_task = tokio::spawn(engine(actions_rx, events_tx, socket));
+
+        actions_tx.send(Action::Decline(7, 42)).unwrap();
+
+        let mut saw_cleared = false;
+        let mut saw_transport_error = false;
+        for _ in 0..50 {
+            match events_rx.try_recv() {
+                Ok(Event::IncomingCleared(7)) => saw_cleared = true,
+                Ok(Event::Status(s)) if s.contains("Could not reach") => {
+                    saw_transport_error = true;
+                }
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => {
+                    // Once the transport-error status has arrived, keep
+                    // draining without sleeping so a same-tick
+                    // `IncomingCleared` (the bug this guards against) is not
+                    // missed by stopping too early.
+                    if saw_transport_error {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+
+        let _ = actions_tx.send(Action::Quit);
+        let _ = engine_task.await;
+
+        assert!(saw_transport_error, "expected a daemon-unreachable status");
+        assert!(!saw_cleared, "card was cleared despite the ctl failure");
+    }
+
+    #[tokio::test]
+    async fn stop_reply_does_not_clear_a_newer_incoming_card() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut reader = BufReader::new(read);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let req: daemon::Request = serde_json::from_str(line.trim()).unwrap();
+                if req.op == "subscribe" {
+                    let snap = serde_json::to_string(&DaemonSnapshot::default()).unwrap();
+                    let _ = write.write_all(snap.as_bytes()).await;
+                    let _ = write.write_all(b"\n").await;
+                    continue;
+                }
+                let reply = daemon::Reply {
+                    ok: true,
+                    state: "idle".into(),
+                    message: "stopped".into(),
+                    data: None,
+                    snapshot: None,
+                };
+                write
+                    .write_all(serde_json::to_string(&reply).unwrap().as_bytes())
+                    .await
+                    .unwrap();
+                write.write_all(b"\n").await.unwrap();
+                return;
+            }
+        });
+
+        let (actions_tx, actions_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (events_tx, events_rx) = mpsc::channel();
+        let engine_task = tokio::spawn(engine(actions_rx, events_tx, socket));
+
+        actions_tx.send(Action::Stop).unwrap();
+
+        let mut saw_stopped = false;
+        let mut saw_all_cleared = false;
+        for _ in 0..50 {
+            match events_rx.try_recv() {
+                Ok(Event::Status(s)) if s == "Airdrop-compatible stopped" => saw_stopped = true,
+                Ok(Event::IncomingAllCleared) => saw_all_cleared = true,
+                Ok(_) => {}
+                Err(mpsc::TryRecvError::Empty) => {
+                    if saw_stopped {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => break,
+            }
+        }
+
+        let _ = actions_tx.send(Action::Quit);
+        let _ = engine_task.await;
+        let _ = server.await;
+
+        assert!(saw_stopped, "expected the stopped status");
+        assert!(
+            !saw_all_cleared,
+            "the Stop reply must leave card clearing to the snapshot subscription"
+        );
+    }
+
+    #[tokio::test]
+    async fn approve_sends_the_displayed_transfer_s_pending_id() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+
+        let server = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                let mut reader = BufReader::new(read);
+                let mut line = String::new();
+                reader.read_line(&mut line).await.unwrap();
+                let req: daemon::Request = serde_json::from_str(line.trim()).unwrap();
+                if req.op == "subscribe" {
+                    let snap = serde_json::to_string(&DaemonSnapshot::default()).unwrap();
+                    let _ = write.write_all(snap.as_bytes()).await;
+                    let _ = write.write_all(b"\n").await;
