@@ -1189,3 +1189,12 @@ mod tests {
         let request: serde_json::Value = serde_json::from_str(&server.await.unwrap()).unwrap();
         assert_eq!(request["op"], "clipboard_start");
         assert_eq!(said, "clipboard sync: clipboard sync started");
+    }
+
+    #[tokio::test]
+    async fn unreachable_daemon_is_reported_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let said = request_clipboard_start(dir.path().join("absent.sock")).await;
+        assert!(said.starts_with("clipboard sync not started"));
+    }
+}
