@@ -989,89 +989,121 @@ async fn cancel_send(state: Arc<Mutex<State>>) -> Reply {
         s.send_stopping = true;
         (cancel, task)
     };
-    Reply {
-        ok: true,
-        state: s.phase.clone(),
-        message: if accepted {
+    if let Some(cancel) = cancel {
+        let _ = cancel.send(true);
+    }
+    let mut task = task;
+    if tokio::time::timeout(TEARDOWN_WAIT, &mut task)
+        .await
+        .is_err()
+    {
+        task.abort();
+        let _ = task.await;
+    }
+    let mut s = state.lock().await;
+    s.send_stopping = false;
+    s.snapshot.active_transfer = None;
+    s.publish();
+    ok_reply(&s, "send cancelled", None)
+}
+
+async fn decide(state: Arc<Mutex<State>>, accepted: bool, id: Option<u64>) -> Reply {
+    let mut s = state.lock().await;
+    match (&s.pending, id) {
+        (None, _) => return err_reply(&s, "no transfer is waiting for approval"),
+        (Some(p), Some(want)) if p.id != want => {
+            return err_reply(&s, "a different transfer is now pending");
+        }
+        _ => {}
+    }
+    let pending = s.pending.take().expect("checked above");
+    if pending.decision.send(accepted).is_err() {
+        s.publish();
+        return err_reply(&s, "transfer request expired");
+    }
+    s.publish();
+    ok_reply(
+        &s,
+        if accepted {
             "transfer approved"
         } else {
             "transfer rejected"
-        }
-        .into(),
-        data: None,
-    }
+        },
+        None,
+    )
 }
 
-/// How long the radio stays up for one discovery pass. It has to outlast
-/// everything `discover` does after spawning it -- readiness polling, one probe,
-/// and the whole browse -- or the radio and the wake expire mid-search, which is
-/// exactly what a picked 30s did. Derived, not chosen.
+async fn wait_for_active_radio(state: &Arc<Mutex<State>>) -> Result<bool> {
+    let (has_receive, mut ready_rx) = {
+        let s = state.lock().await;
+        let has = s.receive_task.as_ref().is_some_and(|t| !t.is_finished());
+        (has, s.radio_ready_tx.subscribe())
+    };
+    if !has_receive {
+        return Ok(false);
+    }
+    if *ready_rx.borrow() {
+        return Ok(true);
+    }
+    let _ = tokio::time::timeout(RADIO_READY_TIMEOUT, ready_rx.wait_for(|v| *v)).await;
+    let ready = *ready_rx.borrow();
+    Ok(ready)
+}
+
+/// How long the radio and the wake stay up for one discovery pass. It has to
+/// outlast everything `discover` does after spawning it (readiness polling, one
+/// probe, the whole browse) or they expire mid-search. Derived, not chosen.
 const DISCOVER_SECONDS: u64 = DISCOVER_WORST_CASE.as_secs();
 
 async fn discover(state: Arc<Mutex<State>>) -> Reply {
-    let radio = {
+    let (ops, identity) = {
         let s = state.lock().await;
-        if s.task.as_ref().is_some_and(|t| !t.is_finished()) {
-            if s.phase == "sending" {
-                return Reply {
-                    ok: false,
-                    state: s.phase.clone(),
-                    message: "cannot browse peers while sending".into(),
-                    data: None,
-                };
+        if s.receive_stopping {
+            return err_reply(&s, "receive window is stopping; retry shortly");
+        }
+        (s.ops.clone(), s.cfg.identity.clone())
+    };
+    let reused_radio = wait_for_active_radio(&state).await.unwrap_or(false);
+    let mut owned_radio = if reused_radio {
+        None
+    } else {
+        match ops.start_radio(DISCOVER_SECONDS).await {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                let s = state.lock().await;
+                return err_reply(&s, format!("start radio: {e:#}"));
             }
-            None
-        } else {
-            Some(match start_radio(DISCOVER_SECONDS).await {
-                Ok(child) => child,
-                Err(e) => {
-                    return Reply {
-                        ok: false,
-                        state: state.lock().await.phase.clone(),
-                        message: format!("start radio: {e:#}"),
-                        data: None,
-                    }
-                }
-            })
         }
     };
-    // A sleeping iPhone keeps AWDL down until it sees an AirDrop wake beacon, and
-    // the only other caller of this is the receive path. Without it here, no
-    // sequence exists that wakes a phone and then sends to it: receiving holds the
-    // daemon's single slot, so the send is refused while the wake is running.
-    let wake = tokio::spawn(crate::advertise::broadcast(
-        crate::advertise::airdrop_wake(),
-        DISCOVER_SECONDS,
-        100,
-    ));
-    let result = tokio::time::timeout(
-        BROWSE_TIMEOUT,
-        airdrop::peers::browse("awdl0", &PathBuf::from(IDENTITY), 8),
-    )
-    .await;
+
+    let wake_ops = ops.clone();
+    let wake = tokio::spawn(async move { wake_ops.wake(DISCOVER_SECONDS).await });
+    let result = tokio::time::timeout(BROWSE_TIMEOUT, ops.browse_peers("awdl0", &identity)).await;
     wake.abort();
-    if let Some(mut child) = radio {
-        let _ = child.kill().await;
+    if let Some(mut handle) = owned_radio.take() {
+        handle.stop().await;
     }
+
+    let mut s = state.lock().await;
     match result {
-        Ok(Ok(peers)) => Reply {
-            ok: true,
-            state: state.lock().await.phase.clone(),
-            message: format!("{} recipient(s)", peers.len()),
-            data: Some(serde_json::to_value(peers).unwrap_or_default()),
-        },
-        Ok(Err(e)) => Reply {
-            ok: false,
-            state: state.lock().await.phase.clone(),
-            message: format!("{e:#}"),
-            data: None,
-        },
-        Err(e) => Reply {
-            ok: false,
-            state: state.lock().await.phase.clone(),
-            message: format!("{e:#}"),
-            data: None,
-        },
+        Ok(Ok(peers)) => {
+            s.snapshot.peers = peers
+                .iter()
+                .map(|p| PeerSummary {
+                    name: p.name.clone(),
+                    instance: p.instance.clone(),
+                    address: p.address.to_string(),
+                })
+                .collect();
+            s.publish();
+            ok_reply(
+                &s,
+                format!("{} recipient(s)", peers.len()),
+                Some(serde_json::to_value(peers).unwrap_or_default()),
+            )
+        }
+        Ok(Err(e)) => err_reply(&s, format!("{e:#}")),
+        Err(e) => err_reply(&s, format!("{e:#}")),
     }
 }
 
@@ -1079,70 +1111,178 @@ async fn start_send(state: Arc<Mutex<State>>, request: Request) -> Reply {
     let host = match request.host {
         Some(v) => v,
         None => {
-            return Reply {
-                ok: false,
-                state: "idle".into(),
-                message: "send requires host".into(),
-                data: None,
-            }
+            let s = state.lock().await;
+            return err_reply(&s, "send requires host");
         }
     };
     let port = request.port.unwrap_or(8770);
     let name = request.name.unwrap_or_else(|| "Linux".into());
     let files = request.files;
     let links = request.links;
-    let task_state = state.clone();
-    {
-        let mut s = state.lock().await;
-        if s.task.as_ref().is_some_and(|t| !t.is_finished()) {
-            return Reply {
-                ok: false,
-                state: s.phase.clone(),
-                message: "another operation is active".into(),
-                data: None,
-            };
-        }
-        s.phase = "sending".into();
-        s.last_error = None;
-        s.send_progress = Some((0, 0));
-        s.task = Some(tokio::spawn(async move {
-            let result = async {
-                let mut radio = start_radio(600).await?;
-                let address = crate::discover::socket_target(&host, port).await?;
-                let client = airdrop::send::Client::new(address, &PathBuf::from(IDENTITY))?;
-                let receiver = client.discover().await?;
-                let (ptx, mut prx) = tokio::sync::watch::channel((0u64, 0u64));
-                let progress_state = task_state.clone();
-                let pump = tokio::spawn(async move {
-                    while prx.changed().await.is_ok() {
-                        let val = *prx.borrow_and_update();
-                        progress_state.lock().await.send_progress = Some(val);
-                    }
-                });
-                let xfer = client
-                    .transfer_with_progress(&name, files, links, Some(ptx))
-                    .await;
-                pump.abort();
-                xfer?;
-                let _ = radio.kill().await;
-                Ok::<String, anyhow::Error>(receiver)
-            }
-            .await;
-            let mut s = task_state.lock().await;
-            s.phase = if result.is_ok() { "idle" } else { "error" }.into();
-            s.send_progress = None;
-            s.task = None;
-            if let Err(e) = result {
-                tracing::error!(error=%e, "Airdrop-compatible send failed");
-                s.last_error = Some(format!("{e:#}"));
-            }
-        }));
+
+    let mut s = state.lock().await;
+    if s.send_stopping {
+        return err_reply(&s, "previous send is stopping; retry shortly");
     }
-    Reply {
-        ok: true,
-        state: "sending".into(),
-        message: "send started".into(),
-        data: None,
+    if s.send_task.as_ref().is_some_and(|t| !t.is_finished()) {
+        return err_reply(&s, "another send is already active");
+    }
+
+    let ops = s.ops.clone();
+    let identity = s.cfg.identity.clone();
+    s.snapshot.last_error = None;
+    s.snapshot.active_transfer = Some(ActiveTransfer {
+        direction: TransferDirection::Send,
+        target: host.clone(),
+        sent_bytes: 0,
+        total_bytes: None,
+    });
+
+    let task_state = state.clone();
+    s.send_run += 1;
+    let my_run = s.send_run;
+    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    s.send_cancel = Some(cancel_tx);
+    s.send_task = Some(tokio::spawn(async move {
+        let reused_radio = tokio::select! {
+            _ = wait_cancelled(&mut cancel_rx) => return,
+            r = wait_for_active_radio(&task_state) => r.unwrap_or(false),
+        };
+        let mut send_recorded = false;
+        let result: Result<bool> = async {
+            let mut owned_radio = if reused_radio {
+                None
+            } else {
+                Some(tokio::select! {
+                    _ = wait_cancelled(&mut cancel_rx) => return Ok(false),
+                    res = ops.start_radio(600) => res?,
+                })
+            };
+            if *cancel_rx.borrow() {
+                if let Some(mut handle) = owned_radio.take() {
+                    handle.stop().await;
+                }
+                return Ok(false);
+            }
+            let (prog_tx, mut prog_rx) = watch::channel((0u64, 0u64));
+            let prog_state = task_state.clone();
+            let prog_task = tokio::spawn(async move {
+                while prog_rx.changed().await.is_ok() {
+                    let (sent, total) = *prog_rx.borrow_and_update();
+                    let mut st = prog_state.lock().await;
+                    if st.send_run != my_run {
+                        break;
+                    }
+                    if let Some(active) = st.snapshot.active_transfer.as_mut() {
+                        active.sent_bytes = sent;
+                        active.total_bytes = Some(total);
+                    }
+                    st.publish();
+                }
+            });
+            {
+                let mut st = task_state.lock().await;
+                if st.send_run != my_run {
+                    prog_task.abort();
+                    drop(st);
+                    if let Some(mut handle) = owned_radio.take() {
+                        handle.stop().await;
+                    }
+                    return Ok(false);
+                }
+                st.send_progress_task = Some(prog_task.abort_handle());
+            }
+            let send_res = tokio::select! {
+                _ = wait_cancelled(&mut cancel_rx) => {
+                    prog_task.abort();
+                    Ok(false)
+                }
+                res = ops.send_transfer(&host, port, &identity, &name, files, links, prog_tx) => {
+                    res.map(|_| true)
+                }
+            };
+            let _ = prog_task.await;
+            // Record a completed send before the radio teardown is awaited: a
+            // Cancel that lands during teardown invalidates this run and the
+            // success would otherwise be dropped although the peer got the data.
+            if matches!(send_res, Ok(true)) {
+                let mut st = task_state.lock().await;
+                if st.send_run == my_run {
+                    // Clear active_transfer in the same critical section: a
+                    // publish during the teardown below must never show the
+                    // raised counter next to a still-active transfer.
+                    st.snapshot.last_send_succeeded += 1;
+                    st.snapshot.active_transfer = None;
+                    // Publish now: `subscribe` reads the last published value,
+                    // not `snapshot`, and teardown below can take a while.
+                    st.publish();
+                    send_recorded = true;
+                }
+            }
+            if let Some(mut handle) = owned_radio.take() {
+                handle.stop().await;
+            }
+            send_res
+        }
+        .await;
+
+        let mut st = task_state.lock().await;
+        if st.send_run != my_run {
+            return;
+        }
+        st.snapshot.active_transfer = None;
+        st.send_task = None;
+        st.send_cancel = None;
+        st.send_progress_task = None;
+        match result {
+            Ok(true) => {
+                if !send_recorded {
+                    st.snapshot.last_send_succeeded += 1;
+                }
+            }
+            Ok(false) => {}
+            Err(e) => {
+                let msg = format!("{e:#}");
+                tracing::error!(error=%msg, "Airdrop-compatible send failed");
+                st.snapshot.last_error = Some(msg);
+            }
+        }
+        st.publish();
+    }));
+
+    s.publish();
+    ok_reply(&s, "send started", None)
+}
+
+async fn report_clipboard(state: Arc<Mutex<State>>, request: Request) -> Reply {
+    let mut s = state.lock().await;
+    s.snapshot.clipboard = request.clipboard;
+    s.publish();
+    ok_reply(&s, "clipboard status updated", None)
+}
+
+/// Publishes `status` for the clipboard-sync run identified by `run_id`, or
+/// drops it and reports `false` if a stop or a later run has already moved
+/// `State::clipboard_run` past it. Used by the reporter task so a status that
+/// was already dequeued cannot overwrite a newer run's or a stop's state just
+/// because it wins the race to acquire the lock after `abort()` is requested.
+async fn apply_clipboard_status(
+    state: &Arc<Mutex<State>>,
+    run_id: u64,
+    status: crate::ipc::ClipboardStatus,
+) -> bool {
+    let mut st = state.lock().await;
+    if st.clipboard_run != run_id {
+        return false;
+    }
+    st.snapshot.clipboard = Some(status);
+    st.publish();
+    true
+}
+
+async fn start_clipboard_sync(state: Arc<Mutex<State>>) -> Reply {
+    start_clipboard_sync_with(state, None, || async {}).await
+}
     }
 }
 
