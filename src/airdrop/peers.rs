@@ -59,10 +59,11 @@ async fn firmware_peers_within(
     path: &std::path::Path,
     iface: &str,
     deadline: tokio::time::Instant,
+    own_ip: Option<std::net::IpAddr>,
+    own_id: Option<&str>,
+    skip: &std::collections::BTreeSet<SocketAddr>,
 ) -> Result<Vec<(SocketAddr, String)>> {
     loop {
-        if let Ok(bytes) = std::fs::read(path) {
-            let found = firmware_peers(&bytes, unix_now()?, iface)?;
             if !found.is_empty() {
                 return Ok(found);
             }
