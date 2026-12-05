@@ -160,21 +160,13 @@ security dump-keychain 2>/dev/null | grep -iE 'rapport|remotepair|RPIdentity|all
 #    whereas a software key returns the raw 32/64 bytes.
 ```
 
-A Frida one-liner (attach to `rapportd`, hook the export call):
-
-```javascript
-// probe-edsk.js —  frida -n rapportd -l probe-edsk.js  (SIP disabled)
-const f = Module.findExportByName('Security', 'SecKeyCopyExternalRepresentation');
-Interceptor.attach(f, {
-  onLeave(ret) {
-    console.log('SecKeyCopyExternalRepresentation ->',
-      ret.isNull() ? 'NULL  (SEP-protected / non-exportable)' : 'data (SOFTWARE key, exportable!)');
-  }
-});
-// Also check whether the signing key advertises the Secure Enclave token:
-const attrs = Module.findExportByName('Security', 'SecKeyCopyAttributes');
-Interceptor.attach(attrs, { onLeave() { /* inspect kSecAttrTokenID == kSecAttrTokenIDSecureEnclave */ } });
-```
+`macos/probe-edsk.js` does this: attach with `frida -n rapportd -l
+macos/probe-edsk.js` (SIP disabled). It hooks `SecKeyCopyExternalRepresentation`
+and logs only whether the observed export returned no data (`NULL`) or non-NULL
+data (plus its byte length), without writing private key material to disk.
+A `NULL` return alone means only that the observed export returned no data;
+confirming Secure Enclave backing requires inspecting the `CFErrorRef` and key
+attributes to verify the call targeted the Ed25519 signing key.
 
 **Interpretation:**
 - `NULL` / `errSecUnimplemented` / `kSecAttrTokenIDSecureEnclave` present →
