@@ -286,18 +286,37 @@ pub fn decode_wrapper(bytes: &[u8]) -> Result<Pasteboard> {
     res
 }
 
+fn get_any<'a>(dict: &'a Dictionary, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter().find_map(|k| dict.get(*k))
+}
+
 fn decode_root(ar: &mut Archive<'_>, root_uid: &Uid) -> Result<Pasteboard> {
     let root_dict = ar
         .resolve_raw(root_uid, 0)?
         .as_dictionary()
         .context("NSKeyedArchiver root object is not a dictionary")?;
 
-    let wrapper_data_file = match root_dict.get("dataFile") {
+    let wrapper_data_file = match get_any(
+        root_dict,
+        &[
+            "dataFile",
+            "UASharedPasteboardInfoWrapperExtraDataKey",
+            "UASharedPasteboardInfoWrapperDataFileKey",
+            "UASharedPasteboardInfoDataFileKey",
+        ],
+    ) {
         Some(v) => ar.as_data(v, 1)?,
         None => None,
     };
 
-    let (pbinfo_dict, pbinfo_guard) = if let Some(pbinfo_val) = root_dict.get("pbinfo") {
+    let (pbinfo_dict, pbinfo_guard) = if let Some(pbinfo_val) = get_any(
+        root_dict,
+        &[
+            "pbinfo",
+            "UASharedPasteboardInfoWrapperPBInfoKey",
+            "UASharedPasteboardInfoKey",
+        ],
+    ) {
         let (v, g) = ar.resolve_deref(pbinfo_val, 1)?;
         let d = v.as_dictionary().context("pbinfo is not a dictionary")?;
         (d, g)
@@ -319,13 +338,13 @@ fn decode_pbinfo<'a>(
 ) -> Result<Pasteboard> {
     let data_file = match wrapper_data_file {
         Some(b) => Some(b),
-        None => match pbinfo.get("dataFile") {
+        None => match get_any(pbinfo, &["dataFile", "UASharedPasteboardInfoDataFileKey"]) {
             Some(v) => ar.as_data(v, 2)?,
             None => None,
         },
     };
 
-    let Some(items_val) = pbinfo.get("items") else {
+    let Some(items_val) = get_any(pbinfo, &["items", "UASharedPasteboardInfoItemsKey"]) else {
         return Ok(Pasteboard::default());
     };
     let item_refs = ar.as_array_uids(items_val, 2)?;
@@ -337,7 +356,9 @@ fn decode_pbinfo<'a>(
             let item_dict = item_val
                 .as_dictionary()
                 .context("UASharedPasteboardItemInfo is not a dictionary")?;
-            let Some(types_val) = item_dict.get("types") else {
+            let Some(types_val) =
+                get_any(item_dict, &["types", "UASharedPasteboardItemInfoTypesKey"])
+            else {
                 return Ok(());
             };
             let type_entries = ar.dict_values(types_val, 4)?;
@@ -347,21 +368,26 @@ fn decode_pbinfo<'a>(
                     let t_dict = t_val
                         .as_dictionary()
                         .context("UASharedPasteboardTypeInfo is not a dictionary")?;
-                    let uti = match t_dict.get("type") {
+                    let uti = match get_any(t_dict, &["type", "UASharedPasteboardTypeInfoTypeKey"])
+                    {
                         Some(v) => ar.as_string(v, 6)?,
                         None => None,
                     }
                     .or(key_uti)
                     .context("UASharedPasteboardTypeInfo missing UTI `type`")?;
 
-                    let inline = match t_dict.get("data") {
-                        Some(v) => ar.as_data(v, 6)?,
-                        None => None,
-                    };
+                    let inline =
+                        match get_any(t_dict, &["data", "UASharedPasteboardTypeInfoDataFileKey"]) {
+                            Some(v) => ar.as_data(v, 6)?,
+                            None => None,
+                        };
                     let data = if let Some(inline_bytes) = inline {
                         inline_bytes
                     } else {
-                        let size = match t_dict.get("dataSize").or_else(|| t_dict.get("size")) {
+                        let size = match get_any(
+                            t_dict,
+                            &["dataSize", "size", "UASharedPasteboardTypeInfoSizeKey"],
+                        ) {
                             Some(v) => ar.as_usize(v, 6)?,
                             None => None,
                         }
@@ -369,7 +395,10 @@ fn decode_pbinfo<'a>(
                         if size == 0 {
                             Vec::new()
                         } else {
-                            let offset = match t_dict.get("offset") {
+                            let offset = match get_any(
+                                t_dict,
+                                &["offset", "UASharedPasteboardTypeInfoOffsetKey"],
+                            ) {
                                 Some(v) => ar.as_usize(v, 6)?,
                                 None => None,
                             }
@@ -500,6 +529,75 @@ pub fn encode_wrapper_for_test(pb: &Pasteboard) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn decodes_macos26_full_key_names() {
+        let mut objects: Vec<Value> = vec![Value::String("$null".into())];
+        let mut t = Dictionary::new();
+        t.insert(
+            "UASharedPasteboardTypeInfoTypeKey".into(),
+            Value::String("public.utf8-plain-text".into()),
+        );
+        t.insert(
+            "UASharedPasteboardTypeInfoOffsetKey".into(),
+            Value::Integer(0.into()),
+        );
+        t.insert(
+            "UASharedPasteboardTypeInfoSizeKey".into(),
+            Value::Integer(5.into()),
+        );
+        objects.push(Value::Dictionary(t));
+        let mut types = Dictionary::new();
+        types.insert(
+            "NS.keys".into(),
+            Value::Array(vec![Value::String("public.utf8-plain-text".into())]),
+        );
+        types.insert(
+            "NS.objects".into(),
+            Value::Array(vec![Value::Uid(Uid::new(1))]),
+        );
+        objects.push(Value::Dictionary(types));
+        let mut item = Dictionary::new();
+        item.insert(
+            "UASharedPasteboardItemInfoTypesKey".into(),
+            Value::Uid(Uid::new(2)),
+        );
+        objects.push(Value::Dictionary(item));
+        let mut info = Dictionary::new();
+        info.insert(
+            "UASharedPasteboardInfoItemsKey".into(),
+            Value::Array(vec![Value::Uid(Uid::new(3))]),
+        );
+        objects.push(Value::Dictionary(info));
+        let mut wrapper = Dictionary::new();
+        wrapper.insert(
+            "UASharedPasteboardInfoWrapperPBInfoKey".into(),
+            Value::Uid(Uid::new(4)),
+        );
+        wrapper.insert(
+            "UASharedPasteboardInfoWrapperExtraDataKey".into(),
+            Value::Data(b"hello".to_vec()),
+        );
+        objects.push(Value::Dictionary(wrapper));
+        let mut top = Dictionary::new();
+        top.insert("root".into(), Value::Uid(Uid::new(5)));
+        let mut root = Dictionary::new();
+        root.insert("$archiver".into(), Value::String("NSKeyedArchiver".into()));
+        root.insert("$top".into(), Value::Dictionary(top));
+        root.insert("$objects".into(), Value::Array(objects));
+        let mut bytes = Vec::new();
+        Value::Dictionary(root)
+            .to_writer_binary(&mut bytes)
+            .unwrap();
+        let decoded = decode_wrapper(&bytes).unwrap();
+        assert_eq!(
+            decoded.items,
+            vec![PasteboardItem {
+                uti: "public.utf8-plain-text".into(),
+                data: b"hello".to_vec(),
+            }]
+        );
+    }
 
     #[test]
     fn roundtrips_multi_representation_archive_with_shared_uids() {
